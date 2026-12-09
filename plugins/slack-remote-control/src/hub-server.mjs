@@ -25,10 +25,23 @@ const LONGEST_RETRY_MS = 30000;
 const SOCKET_CLOSE_MS = 2000;
 const SOCKET_MODE_READY_MS = 15000;
 const CLAIM_RETRY_MS = 100;
-const STALE_LOCK_MS = 10000;
+// Longer than any hold of the claim lock, the longest being a takeover's wait for its Socket Mode connection.
+const STALE_LOCK_MS = SOCKET_MODE_READY_MS * 2;
 
 function timeout(promise, milliseconds, fallback) {
   return Promise.race([promise, sleep(milliseconds).then(() => fallback)]);
+}
+
+// The file at `path`, as a string that changes when another file is put there, or null when there is none. The change
+// time is part of it because an inode number can be reused once its file is removed.
+function fileAt(path) {
+  try {
+    const { dev, ino, ctimeMs } = lstatSync(path);
+    return `${dev} ${ino} ${ctimeMs}`;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
 }
 
 function inodeAt(path) {
@@ -79,8 +92,8 @@ function lockHolder(lockPath) {
 
 /**
  * Runs `action` while holding `<path>.lock`, so no two hubs interleave their check of the socket path with their
- * removal and linking of it. The lock is a file naming the holder's PID, created whole by linking it into place,
- * which fails while another hub holds it. A lock whose PID is not running, or older than any claim takes, is left
+ * replacing of it. The lock is a file naming the holder's PID, created whole by linking it into place,
+ * which fails while another hub holds it. A lock whose PID is not running, or older than any hold of it lasts, is left
  * by a hub that died holding it and is removed. `mine` is the path this hub writes its own lock file at before
  * linking it; that file is removed on every exit. Resolves to what `action` resolves to.
  */
@@ -281,9 +294,11 @@ class Hub {
   // older one, fails when something other than a hub answers there, and otherwise links its socket to the path,
   // after removing a socket file nobody answers on. A peer that accepts the connection is live however long it takes
   // to answer; only a connection that fails makes the socket file one nobody answers on, and that is checked again
-  // under the claim lock before the file is replaced.
+  // under the claim lock before the file is replaced. Every change to the socket path is made under that lock.
   async claim(temporary) {
     for (;;) {
+      // Read before connecting, so a file put there after the peer accepted never passes for the peer's.
+      const peerFile = fileAt(this.path);
       const peer = await tryConnect(this.path);
       if (peer) {
         const queue = messageQueue(peer);
@@ -300,9 +315,10 @@ class Hub {
             this.finish();
             return;
           }
-          if (await this.takeOver(queue, temporary)) return;
+          if (await this.takeOver(queue, temporary, peerFile)) return;
         }
-        // The peer closed the connection without answering, or refused the handover; look at the path again.
+        // The peer closed the connection without answering, refused the handover, or no longer holds the path; look at
+        // the path again.
         peer.destroy();
         await sleep(CLAIM_RETRY_MS);
         continue;
@@ -326,24 +342,34 @@ class Hub {
   }
 
   // The new hub opens its Socket Mode connection once the older hub has accepted, and claims the path only once that
-  // connection is open, so one is open at every moment of the handover and a refused hub never opens one. Resolves to
-  // false when the older hub refuses or closes the connection.
-  async takeOver(queue, temporary) {
+  // connection is open, so one is open at every moment of the handover and a refused hub never opens one. It holds the
+  // claim lock from before it opens that connection until it has claimed the path, and opens it only while the path
+  // still holds `peerFile`, the older hub's socket, so no other hub can claim the path in between, even one that
+  // finds the older hub dead, and this hub never opens a connection it must give up to another hub. Resolves to false
+  // when the older hub refuses or closes the connection, or the path no longer holds its socket.
+  async takeOver(queue, temporary, peerFile) {
     queue.send({ id: 2, op: 'handover' });
     const answer = await queue.next();
     if (answer?.op !== 'accepted') return false;
-    this.predecessor = true;
-    this.early = [];
-    this.socketMode.start();
-    const ready = await timeout(
-      this.socketMode.ready.then(() => true),
-      SOCKET_MODE_READY_MS,
-      false,
-    );
-    if (!ready) {
-      throw new Failure(`the Socket Mode connection did not open within ${SOCKET_MODE_READY_MS / 1000} seconds`);
-    }
-    renameSync(temporary, this.path);
+    const claimed = await withClaimLock(this.path, `${temporary}.lock`, async () => {
+      if (fileAt(this.path) !== peerFile) return false;
+      this.predecessor = true;
+      this.early = [];
+      this.socketMode.start();
+      const ready = await timeout(
+        this.socketMode.ready.then(() => true),
+        SOCKET_MODE_READY_MS,
+        false,
+      );
+      if (!ready) {
+        await this.socketMode.stop();
+        removeIfPresent(temporary);
+        throw new Failure(`the Socket Mode connection did not open within ${SOCKET_MODE_READY_MS / 1000} seconds`);
+      }
+      renameSync(temporary, this.path);
+      return true;
+    });
+    if (!claimed) return false;
     queue.send({ op: 'claimed' });
     this.followPredecessor(queue);
     return true;

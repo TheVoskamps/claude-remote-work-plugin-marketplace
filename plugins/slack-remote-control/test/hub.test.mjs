@@ -422,6 +422,37 @@ describe('the hub', () => {
     assert.equal(mock.sockets.length, 1);
   });
 
+  test('a hub started while a takeover waits for Socket Mode, from a hub that died, leaves one hub and one connection', async () => {
+    await setUp();
+    const newer = pluginAt('0.2.0');
+    const older = startHub(PLUGIN_ROOT);
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === older.child.pid, 5000, 'the older hub');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'the older hub connection');
+
+    // Two failed attempts hold the taking-over hub's Socket Mode connection back for 3 seconds.
+    mock.connectionsOpenFailures = 2;
+    const second = startHub(newer);
+    await waitFor(() => mock.calls('apps.connections.open').length === 2, 5000, 'the takeover to open Socket Mode');
+    older.child.kill('SIGKILL');
+    await older.done;
+    const third = startHub(newer);
+
+    await waitFor(() => third.child.exitCode !== null, 10000, 'the third hub to exit');
+    assert.equal(third.child.exitCode, 0);
+    assert.equal((await askHub(sandbox, 'fablegate'))?.pid, second.child.pid);
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'one Socket Mode connection');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(mock.openSockets().length, 1);
+    assert.equal(mock.calls('apps.connections.open').length, 4);
+
+    const client = await open(newer);
+    assert.equal(client.hub.pid, second.child.pid);
+    await client.subscribe(CHANNEL, THREAD);
+    const received = nextReply(client);
+    await mock.sendEvent(humanReply());
+    assert.equal((await received).user, 'U0HUMAN01');
+  });
+
   test('a handover overlapping another keeps a reply in a thread only the oldest hub knew of', async () => {
     await setUp();
     const middle = pluginAt('0.2.0');
