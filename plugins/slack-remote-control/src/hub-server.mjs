@@ -173,8 +173,8 @@ class Hub {
     this.version = pluginVersion();
     this.clients = new Set();
     this.subscribers = new Map();
-    // Replies held for threads the previous hub's clients had subscribed to, or it held replies for, until a client
-    // subscribes again; a handover passes them on.
+    // Replies held until a client subscribes again, for threads the previous hub's clients had subscribed to or it held
+    // replies for, and for those in `graceThreads`; a handover passes them on.
     this.orphans = new Map();
     // While set, the threads held in `orphans` only because a reply arrived in them in the 30 seconds after this hub
     // claimed the path, when its clients may not have subscribed again yet; they are dropped once that time is up.
@@ -347,7 +347,8 @@ class Hub {
     }, scaled(RECONNECT_GRACE_MS)).unref();
   }
 
-  // Sends a reply to the thread's subscribers, or holds it when the thread has none.
+  // Sends a reply to the thread's subscribers. A thread with none has the reply held when its replies are held already
+  // or the 30 seconds `beginGrace` opens have not run out, and dropped otherwise.
   deliver(key, event) {
     const subscribers = this.subscribers.get(key);
     if (!subscribers?.size) {
