@@ -112,6 +112,14 @@ describe('the hub', () => {
     return new Promise((resolve) => client.once('reply', resolve));
   }
 
+  // Resolves to `received`, or rejects when it has not resolved within 5 seconds.
+  function unlessLost(received) {
+    const lost = new Promise((resolve, reject) => {
+      setTimeout(() => reject(new Error('the reply was lost')), 5000).unref();
+    });
+    return Promise.race([received, lost]);
+  }
+
   beforeEach(() => {
     clients = [];
     fakes = [];
@@ -492,10 +500,12 @@ describe('the hub', () => {
     await client.subscribe(CHANNEL, THREAD);
     await waitFor(() => mock.openSockets().length === 1, 2000, 'a Socket Mode connection');
     const killedAt = Date.now();
-    process.kill(client.hub.pid, 'SIGKILL');
+    // Kept before the kill: the client's `hub` names the new hub once it has reconnected.
+    const killedPid = client.hub.pid;
+    process.kill(killedPid, 'SIGKILL');
     const replacement = await waitFor(async () => {
       const answer = await askHub(sandbox, 'fablegate');
-      return answer && answer.pid !== client.hub.pid ? answer : null;
+      return answer && answer.pid !== killedPid ? answer : null;
     }, 5000, 'a new hub');
     assert.ok(alive(replacement.pid));
     await waitFor(
@@ -504,10 +514,101 @@ describe('the hub', () => {
       () =>
         `the new hub connection (sockets ${JSON.stringify(mock.sockets.map(({ openedAt, closedAt }) => [openedAt, closedAt]))}, killed at ${killedAt})`,
     );
-    // The subscription travels on the client's new connection after the hub answers its hello.
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    // The new hub holds the reply until the client has subscribed again.
     const received = nextReply(client);
     await mock.sendEvent(humanReply());
-    assert.equal((await received).thread_ts, THREAD);
+    assert.equal((await unlessLost(received)).thread_ts, THREAD);
+  });
+
+  test('a client whose hub is killed while a takeover waits over 5 seconds for Socket Mode reaches the new hub', async () => {
+    await setUp();
+    const newer = pluginAt('0.2.0');
+    const client = await open();
+    const errors = [];
+    client.on('error', (error) => errors.push(error));
+    await client.subscribe(CHANNEL, THREAD);
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'the older hub connection');
+
+    // Three failed attempts hold the taking-over hub's Socket Mode connection back for 7 seconds.
+    mock.connectionsOpenFailures = 3;
+    const second = startHub(newer);
+    await waitFor(() => mock.calls('apps.connections.open').length === 2, 5000, 'the takeover to open Socket Mode');
+    process.kill(client.hub.pid, 'SIGKILL');
+
+    await waitFor(() => client.hub.pid === second.child.pid || errors.length > 0, 20000, 'the client to reconnect');
+    assert.deepEqual(errors, []);
+    const received = nextReply(client);
+    await mock.sendEvent(humanReply());
+    assert.equal((await unlessLost(received)).thread_ts, THREAD);
+    assert.equal(mock.openSockets().length, 1);
+  });
+
+  test('a reply in a thread with no subscriber, soon after a hub claims the path, reaches a client that subscribes', async () => {
+    await setUp();
+    const hub = startHub(PLUGIN_ROOT);
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === hub.child.pid, 5000, 'the hub');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'its Socket Mode connection');
+    await mock.sendEvent(humanReply());
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    const client = await open();
+    const received = nextReply(client);
+    await client.subscribe(CHANNEL, THREAD);
+    assert.equal((await unlessLost(received)).user, 'U0HUMAN01');
+  });
+
+  test('a reply in a thread with no subscriber is dropped once 30 seconds pass after the hub claims the path', async () => {
+    // At this scale 30 seconds is 300 ms.
+    await setUp({ timeScale: '0.01' });
+    const hub = startHub(PLUGIN_ROOT);
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === hub.child.pid, 5000, 'the hub');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'its Socket Mode connection');
+    await mock.sendEvent(humanReply());
+    await new Promise((resolve) => setTimeout(resolve, 600));
+
+    const client = await open();
+    const replies = [];
+    client.on('reply', (reply) => replies.push(reply));
+    await client.subscribe(CHANNEL, THREAD);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.deepEqual(replies, []);
+  });
+
+  test('a client whose connection closes while it subscribes again connects again and emits no error', async () => {
+    await setUp();
+    const sockets = new Set();
+    let subscribes = 0;
+    const server = createServer((socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      const queue = messageQueue(socket);
+      (async () => {
+        for (let message = await queue.next(); message; message = await queue.next()) {
+          if (message.op === 'hello') {
+            queue.send({ id: message.id, ok: true, version: '0.1.0' });
+          } else if (message.op === 'subscribe') {
+            subscribes += 1;
+            // The second subscribe is the first one sent again after a reconnect; the hub goes away under it.
+            if (subscribes === 2) socket.destroy();
+            else queue.send({ id: message.id, ok: true, channel: message.channel });
+          }
+        }
+      })();
+    });
+    await new Promise((resolve) => server.listen(socketFile(), resolve));
+    fakes.push({ close: () => server.close() });
+
+    const { HubClient } = await import(pathToFileURL(join(PLUGIN_ROOT, 'src', 'lib', 'hub-client.mjs')));
+    const client = await HubClient.open('fablegate');
+    clients.push(client);
+    const errors = [];
+    client.on('error', (error) => errors.push(error));
+    await client.subscribe(CHANNEL, THREAD);
+    for (const socket of sockets) socket.destroy();
+
+    await waitFor(() => subscribes === 3, 5000, 'a third subscribe');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.deepEqual(errors, []);
+    for (const socket of sockets) socket.destroy();
   });
 });

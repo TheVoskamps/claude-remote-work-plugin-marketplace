@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { claimLockHeld } from './claim-lock.mjs';
 import { Failure, PREFIX } from './errors.mjs';
 import { attachLines, tryConnect } from './lines.mjs';
 import { ensureHubDirectory, socketPath } from './paths.mjs';
@@ -73,6 +74,9 @@ export class HubClient extends EventEmitter {
     return client;
   }
 
+  // Gives up 5 seconds after it begins, or 15 after starting a hub to replace an older one, and no sooner than that
+  // long after it last saw a running hub holding the claim lock, since a hub waiting for that lock can claim the path
+  // only once the holder lets go.
   async #connect() {
     let deadline = Date.now() + START_TIMEOUT_MS;
     let started = null;
@@ -96,6 +100,9 @@ export class HubClient extends EventEmitter {
         started = startHub(this.#workspace);
       }
       if (started?.exited && started.status !== 0) throw hubFailure(started, this.#workspace);
+      if (claimLockHeld(this.#path)) {
+        deadline = Math.max(deadline, Date.now() + (replacing ? REPLACE_TIMEOUT_MS : START_TIMEOUT_MS));
+      }
       if (Date.now() > deadline) throw new Failure(`no hub for workspace ${this.#workspace} answered on ${this.#path}`);
       await sleep(RETRY_INTERVAL_MS);
     }
@@ -132,7 +139,16 @@ export class HubClient extends EventEmitter {
     if (socket !== this.#adopted || this.#closed) return;
     this.#adopted = null;
     this.#connect()
-      .then(() => Promise.all([...this.#threads.values()].map(({ channel, ts }) => this.subscribe(channel, ts))))
+      .then(async () => {
+        const adopted = this.#adopted;
+        try {
+          await Promise.all([...this.#threads.values()].map(({ channel, ts }) => this.subscribe(channel, ts)));
+        } catch (error) {
+          // A connection that closed during these subscriptions has a reconnect of its own, which subscribes again.
+          if (adopted !== this.#adopted || this.#closed) return;
+          throw error;
+        }
+      })
       .catch((error) => this.emit('error', error));
   }
 

@@ -1,17 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import {
-  closeSync,
-  fstatSync,
-  linkSync,
-  lstatSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { linkSync, lstatSync, renameSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
+import { removeIfPresent, withClaimLock } from './lib/claim-lock.mjs';
 import { CHANNEL_ID, loadConfig, normalizeChannel, readTokens } from './lib/config.mjs';
 import { Failure } from './lib/errors.mjs';
 import { attachLines, messageQueue, tryConnect } from './lib/lines.mjs';
@@ -25,8 +16,8 @@ const LONGEST_RETRY_MS = 30000;
 const SOCKET_CLOSE_MS = 2000;
 const SOCKET_MODE_READY_MS = 15000;
 const CLAIM_RETRY_MS = 100;
-// Longer than any hold of the claim lock, the longest being a takeover's wait for its Socket Mode connection.
-const STALE_LOCK_MS = SOCKET_MODE_READY_MS * 2;
+// Longer than a client that is retrying when this hub claims the path takes to reach it and subscribe again.
+const RECONNECT_GRACE_MS = 30000;
 
 function timeout(promise, milliseconds, fallback) {
   return Promise.race([promise, sleep(milliseconds).then(() => fallback)]);
@@ -41,87 +32,6 @@ function fileAt(path) {
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw error;
-  }
-}
-
-function inodeAt(path) {
-  try {
-    return lstatSync(path).ino;
-  } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  }
-}
-
-function removeIfPresent(path) {
-  try {
-    unlinkSync(path);
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
-}
-
-// Whether a process with `pid` is running. One this user may not signal answers EPERM, and that counts as running.
-function processAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
-}
-
-// The lock at `lockPath` as `{ inode, pid, ageMs }`, read through one descriptor so the three belong to one file, or
-// null when there is none.
-function lockHolder(lockPath) {
-  let descriptor;
-  try {
-    descriptor = openSync(lockPath, 'r');
-  } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  }
-  try {
-    const { ino, mtimeMs } = fstatSync(descriptor);
-    return { inode: ino, pid: Number(readFileSync(descriptor, 'utf8').trim()), ageMs: Date.now() - mtimeMs };
-  } finally {
-    closeSync(descriptor);
-  }
-}
-
-/**
- * Runs `action` while holding `<path>.lock`, so no two hubs interleave their check of the socket path with their
- * replacing of it. The lock is a file naming the holder's PID, created whole by linking it into place,
- * which fails while another hub holds it. A lock whose PID is not running, or older than any hold of it lasts, is left
- * by a hub that died holding it and is removed. `mine` is the path this hub writes its own lock file at before
- * linking it; that file is removed on every exit. Resolves to what `action` resolves to.
- */
-async function withClaimLock(path, mine, action) {
-  const lockPath = `${path}.lock`;
-  writeFileSync(mine, `${process.pid}\n`, { mode: 0o600 });
-  try {
-    for (;;) {
-      try {
-        linkSync(mine, lockPath);
-        break;
-      } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-      }
-      const holder = lockHolder(lockPath);
-      if (holder && (!processAlive(holder.pid) || holder.ageMs > STALE_LOCK_MS)) {
-        if (inodeAt(lockPath) === holder.inode) removeIfPresent(lockPath);
-        continue;
-      }
-      await sleep(CLAIM_RETRY_MS);
-    }
-    try {
-      return await action();
-    } finally {
-      if (inodeAt(lockPath) === inodeAt(mine)) removeIfPresent(lockPath);
-    }
-  } finally {
-    removeIfPresent(mine);
   }
 }
 
@@ -266,6 +176,9 @@ class Hub {
     // Replies held for threads the previous hub's clients had subscribed to, or it held replies for, until a client
     // subscribes again; a handover passes them on.
     this.orphans = new Map();
+    // While set, the threads held in `orphans` only because a reply arrived in them in the 30 seconds after this hub
+    // claimed the path, when its clients may not have subscribed again yet; they are dropped once that time is up.
+    this.graceThreads = null;
     this.channels = new Map();
     // Replies that arrive during a takeover before the previous hub's state, which says which threads to keep.
     this.early = null;
@@ -339,6 +252,7 @@ class Hub {
       });
       if (!linked) continue;
       removeIfPresent(temporary);
+      this.beginGrace();
       this.socketMode.start();
       this.scheduleIdleExit();
       return;
@@ -374,6 +288,7 @@ class Hub {
       return true;
     });
     if (!claimed) return false;
+    this.beginGrace();
     queue.send({ op: 'claimed' });
     this.followPredecessor(queue);
     return true;
@@ -394,6 +309,7 @@ class Hub {
   adopt({ channels, threads, held = [] }) {
     for (const [name, id] of channels) this.channels.set(name, id);
     for (const key of threads) {
+      this.graceThreads?.delete(key);
       if (!this.subscribers.get(key)?.size && !this.orphans.has(key)) this.orphans.set(key, []);
     }
     for (const [key, events] of held) for (const event of events) this.deliver(key, event);
@@ -421,10 +337,24 @@ class Hub {
     this.deliver(threadKey(event.channel, event.thread_ts), event);
   }
 
+  // Opens the 30 seconds in which a reply in any thread with no subscriber is held, so a reply that arrives before a
+  // client of a hub that died, or of the hub this one took over from, has subscribed again reaches it once it has.
+  beginGrace() {
+    this.graceThreads = new Set();
+    setTimeout(() => {
+      for (const key of this.graceThreads) this.orphans.delete(key);
+      this.graceThreads = null;
+    }, scaled(RECONNECT_GRACE_MS)).unref();
+  }
+
   // Sends a reply to the thread's subscribers, or holds it when the thread has none.
   deliver(key, event) {
     const subscribers = this.subscribers.get(key);
     if (!subscribers?.size) {
+      if (this.graceThreads && !this.orphans.has(key)) {
+        this.orphans.set(key, []);
+        this.graceThreads.add(key);
+      }
       this.orphans.get(key)?.push(event);
       return;
     }
@@ -557,6 +487,7 @@ class Hub {
     connection.threads.add(key);
     const held = this.orphans.get(key) ?? [];
     this.orphans.delete(key);
+    this.graceThreads?.delete(key);
     for (const event of held) connection.send(this.replyMessage(event));
     return { ok: true, channel: resolved.id };
   }
