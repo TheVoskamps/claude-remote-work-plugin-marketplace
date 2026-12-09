@@ -38,10 +38,48 @@ function humanReply(fields = {}) {
   return { type: 'message', channel: CHANNEL, thread_ts: THREAD, ts: '1800000000.000300', user: 'U0HUMAN01', text: 'hi', ...fields };
 }
 
+/**
+ * Listens on `path` as a hub of version 0.1.0 with no Socket Mode connection, and resolves once listening. It
+ * answers a handover `accepted` when `accept()` is true and `refused` otherwise. Once claimed it waits for
+ * `release`, then sends `state` naming `threads`, then `done`. Its hello answer carries no PID, so no test kills it
+ * as a hub. `handovers` counts the handovers asked of it, and `close` stops it and closes its connections.
+ */
+async function fakeHub(path, { accept, release = Promise.resolve(), threads = [] }) {
+  const sockets = new Set();
+  const fake = { handovers: 0 };
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    const queue = messageQueue(socket);
+    (async () => {
+      for (let message = await queue.next(); message; message = await queue.next()) {
+        if (message.op === 'hello') {
+          queue.send({ id: message.id, ok: true, version: '0.1.0' });
+        } else if (message.op === 'handover') {
+          fake.handovers += 1;
+          queue.send({ id: message.id, op: accept() ? 'accepted' : 'refused' });
+        } else if (message.op === 'claimed') {
+          await release;
+          queue.send({ op: 'state', channels: [], threads, held: [] });
+          queue.send({ op: 'done' });
+          socket.end();
+        }
+      }
+    })();
+  });
+  await new Promise((resolve) => server.listen(path, resolve));
+  fake.close = () => {
+    for (const socket of sockets) socket.destroy();
+    server.close();
+  };
+  return fake;
+}
+
 describe('the hub', () => {
   let mock;
   let sandbox;
   let clients;
+  let fakes;
   let savedEnv;
 
   // Uses the sandbox for this process, which the hubs its clients start inherit.
@@ -76,10 +114,12 @@ describe('the hub', () => {
 
   beforeEach(() => {
     clients = [];
+    fakes = [];
     savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   });
   afterEach(async () => {
     for (const client of clients) client.close();
+    for (const fake of fakes) fake.close();
     await destroySandbox(sandbox, ['fablegate']);
     await mock.close();
     for (const [key, value] of Object.entries(savedEnv)) {
@@ -333,6 +373,81 @@ describe('the hub', () => {
     await waitFor(() => !alive(secondPid), 5000, 'the second hub to exit');
     const received = nextReply(third);
     await third.subscribe(CHANNEL, THREAD);
+    const lost = new Promise((resolve, reject) => {
+      setTimeout(() => reject(new Error('the held reply was lost')), 2000).unref();
+    });
+    assert.equal((await Promise.race([received, lost])).user, 'U0HUMAN01');
+  });
+
+  // A copy of the plugin at `version`.
+  function pluginAt(version) {
+    const root = copyPlugin(sandbox, `v${version}`);
+    const manifest = join(root, '.claude-plugin', 'plugin.json');
+    writeFileSync(manifest, readFileSync(manifest, 'utf8').replace('"version": "0.1.0"', `"version": "${version}"`));
+    return root;
+  }
+
+  // The workspace's socket path, with its directory made.
+  function socketFile() {
+    const hubDirectory = join(sandbox.stateDir, 'hub');
+    mkdirSync(hubDirectory, { recursive: true, mode: 0o700 });
+    return join(hubDirectory, 'fablegate.sock');
+  }
+
+  function startHub(root) {
+    const run = start(join(root, 'src', 'hub.mjs'), ['fablegate'], { env: sandbox.env, cwd: sandbox.root });
+    sandbox.hubPids.add(run.child.pid);
+    return run;
+  }
+
+  test('a hub whose handover is refused holds no Socket Mode connection, and takes over once accepted', async () => {
+    await setUp();
+    const newer = pluginAt('0.2.0');
+    let accepting = false;
+    const fake = await fakeHub(socketFile(), { accept: () => accepting });
+    fakes.push(fake);
+    const hub = startHub(newer);
+    await waitFor(() => fake.handovers >= 3, 5000, 'three refused handovers');
+    assert.equal(mock.calls('apps.connections.open').length, 0);
+
+    accepting = true;
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === hub.child.pid, 5000, 'the new hub');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'its Socket Mode connection');
+    const client = await open(newer);
+    await client.subscribe(CHANNEL, THREAD);
+    const received = nextReply(client);
+    await mock.sendEvent(humanReply());
+    assert.equal((await received).user, 'U0HUMAN01');
+    assert.equal(mock.sockets.length, 1);
+  });
+
+  test('a handover overlapping another keeps a reply in a thread only the oldest hub knew of', async () => {
+    await setUp();
+    const middle = pluginAt('0.2.0');
+    const newest = pluginAt('0.3.0');
+    let release;
+    const released = new Promise((resolve) => {
+      release = resolve;
+    });
+    fakes.push(await fakeHub(socketFile(), { accept: () => true, release: released, threads: [`${CHANNEL} ${THREAD}`] }));
+
+    const second = startHub(middle);
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.version === '0.2.0', 5000, 'the middle hub');
+    // The newest hub asks the middle one to hand over while the middle one still waits for the oldest one's state.
+    const third = startHub(newest);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    release();
+
+    await waitFor(() => second.child.exitCode !== null, 5000, 'the middle hub to exit');
+    assert.equal(second.child.exitCode, 0);
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === third.child.pid, 5000, 'the newest hub');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'one Socket Mode connection');
+    await mock.sendEvent(humanReply());
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    const client = await open(newest);
+    const received = nextReply(client);
+    await client.subscribe(CHANNEL, THREAD);
     const lost = new Promise((resolve, reject) => {
       setTimeout(() => reject(new Error('the held reply was lost')), 2000).unref();
     });

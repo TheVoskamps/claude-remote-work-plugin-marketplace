@@ -193,6 +193,8 @@ class SocketMode {
   }
 
   #receive(socket, data) {
+    // Once stopped, an envelope goes unacknowledged, so Slack redelivers it to the connection that replaces this one.
+    if (this.#stopped) return;
     let envelope;
     try {
       envelope = JSON.parse(data);
@@ -233,9 +235,10 @@ class SocketMode {
  * - `{ op: 'subscribe', channel, ts }` answers `{ ok, channel }`; each human reply in the thread then arrives as
  *   `{ op: 'reply', channel, thread_ts, ts, user, text }`.
  *
- * A newer hub takes over from it with `handover`, answered `accepted` or `refused`, and then `claimed` once the
- * newer hub holds the socket path. This hub then sends `state`, forwards each later human reply as `event`, closes
- * its clients and its Socket Mode connection, sends `done`, and exits.
+ * A newer hub takes over from it with `handover`, answered `accepted`, or `refused` while this hub is handing over
+ * to another or still taking over from its own predecessor, and then `claimed` once the newer hub holds the socket
+ * path. This hub then sends `state`, forwards each later human reply as `event`, closes its clients and its Socket
+ * Mode connection, sends `done`, and exits.
  */
 class Hub {
   constructor({ path, tokens, idleMinutes }) {
@@ -251,6 +254,8 @@ class Hub {
     this.channels = new Map();
     // Replies that arrive during a takeover before the previous hub's state, which says which threads to keep.
     this.early = null;
+    // True from an accepted handover until the previous hub's connection closes, after its `done`.
+    this.predecessor = false;
     this.handingOver = null;
     this.successor = null;
     this.idleTimer = null;
@@ -295,7 +300,7 @@ class Hub {
             this.finish();
             return;
           }
-          if (await this.takeOver(peer, queue, temporary)) return;
+          if (await this.takeOver(queue, temporary)) return;
         }
         // The peer closed the connection without answering, or refused the handover; look at the path again.
         peer.destroy();
@@ -320,9 +325,15 @@ class Hub {
     }
   }
 
-  // The new hub's Socket Mode connection is open before it asks, so one is open at every moment of the handover.
-  async takeOver(peer, queue, temporary) {
-    this.early ??= [];
+  // The new hub opens its Socket Mode connection once the older hub has accepted, and claims the path only once that
+  // connection is open, so one is open at every moment of the handover and a refused hub never opens one. Resolves to
+  // false when the older hub refuses or closes the connection.
+  async takeOver(queue, temporary) {
+    queue.send({ id: 2, op: 'handover' });
+    const answer = await queue.next();
+    if (answer?.op !== 'accepted') return false;
+    this.predecessor = true;
+    this.early = [];
     this.socketMode.start();
     const ready = await timeout(
       this.socketMode.ready.then(() => true),
@@ -332,15 +343,7 @@ class Hub {
     if (!ready) {
       throw new Failure(`the Socket Mode connection did not open within ${SOCKET_MODE_READY_MS / 1000} seconds`);
     }
-    queue.send({ id: 2, op: 'handover' });
-    const answer = await queue.next();
-    if (answer?.op !== 'accepted') {
-      peer.destroy();
-      this.early = null;
-      return false;
-    }
     renameSync(temporary, this.path);
-    this.scheduleIdleExit();
     queue.send({ op: 'claimed' });
     this.followPredecessor(queue);
     return true;
@@ -351,21 +354,19 @@ class Hub {
       if (message.op === 'state') this.adopt(message);
       else if (message.op === 'event') this.onEvent(message.event);
     }
+    this.predecessor = false;
     this.releaseEarly();
+    this.scheduleIdleExit();
   }
 
   // Takes over the previous hub's state: the channel names it resolved, the threads its clients had subscribed to or
-  // it held replies for, and those held replies. A hub that has itself handed over since passes the state on.
+  // it held replies for, and those held replies.
   adopt({ channels, threads, held = [] }) {
-    if (this.successor) {
-      this.successor({ op: 'state', channels, threads, held });
-    } else {
-      for (const [name, id] of channels) this.channels.set(name, id);
-      for (const key of threads) {
-        if (!this.subscribers.get(key)?.size && !this.orphans.has(key)) this.orphans.set(key, []);
-      }
-      for (const [key, events] of held) for (const event of events) this.deliver(key, event);
+    for (const [name, id] of channels) this.channels.set(name, id);
+    for (const key of threads) {
+      if (!this.subscribers.get(key)?.size && !this.orphans.has(key)) this.orphans.set(key, []);
     }
+    for (const [key, events] of held) for (const event of events) this.deliver(key, event);
     this.releaseEarly();
   }
 
@@ -378,7 +379,7 @@ class Hub {
 
   onEvent(event) {
     if (!isHumanReply(event)) return;
-    // Held back before forwarding too, so a successor gets the previous hub's state before replies in its threads.
+    // Held back until the previous hub's state arrives, so a reply in a thread only that hub knew of is kept.
     if (this.early) {
       this.early.push(event);
       return;
@@ -430,7 +431,8 @@ class Hub {
           answer(await this.subscribe(connection, message));
           break;
         case 'handover':
-          if (this.handingOver) {
+          // Until its own predecessor is done this hub lacks that hub's state, so it has none whole to hand on.
+          if (this.handingOver || this.predecessor) {
             answer({ op: 'refused' });
           } else {
             this.handingOver = connection;
@@ -456,13 +458,17 @@ class Hub {
       subscribers?.delete(connection);
       if (subscribers?.size === 0) this.subscribers.delete(key);
     }
-    if (connection === this.handingOver && !this.successor) this.handingOver = null;
+    // A hub that closes before claiming the path leaves this one serving, idle timer included.
+    if (connection === this.handingOver && !this.successor) {
+      this.handingOver = null;
+      this.scheduleIdleExit();
+    }
     if (connection.role === 'client') this.scheduleIdleExit();
   }
 
   scheduleIdleExit() {
     clearTimeout(this.idleTimer);
-    if (this.idleMinutes > 0 && this.clients.size === 0 && !this.handingOver) {
+    if (this.idleMinutes > 0 && this.clients.size === 0 && !this.handingOver && !this.predecessor) {
       this.idleTimer = setTimeout(() => this.finish(), scaled(this.idleMinutes * 60000));
     }
   }
