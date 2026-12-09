@@ -54,7 +54,7 @@ export function tokensText(botToken = BOT_TOKEN, appToken = APP_TOKEN) {
   return `schema-version: 1\nbot-token: ${botToken}\napp-token: ${appToken}\n`;
 }
 
-/** Starts a program with Node and collects its output; `lines` resolves when a stdout line matches a pattern. */
+/** Starts a program with Node and collects its output; `line` resolves when a stdout line matches a pattern. */
 export function start(file, args, { env, cwd }) {
   const child = spawn(process.execPath, [file, ...args], { env, cwd, stdio: ['pipe', 'pipe', 'pipe'] });
   const run = { child, stdout: '', stderr: '' };
