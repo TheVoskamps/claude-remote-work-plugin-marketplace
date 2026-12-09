@@ -136,7 +136,10 @@ export class HubClient extends EventEmitter {
       .catch((error) => this.emit('error', error));
   }
 
-  /** Sends one request to the hub and resolves to its answer, which carries `ok` and, on failure, `error`. */
+  /**
+   * Sends one request to the hub and resolves to its answer, which carries `ok` and, on failure, `error`. Rejects
+   * with a Failure when the connection is closed already or closes before the answer arrives.
+   */
   request(message) {
     const socket = this.#socket;
     if (!socket || socket.destroyed) return Promise.reject(new Failure('the connection to the hub closed'));
@@ -148,7 +151,10 @@ export class HubClient extends EventEmitter {
     });
   }
 
-  /** Subscribes to the thread whose root message is `ts` in `channel`, a channel ID or name. */
+  /**
+   * Subscribes to the thread whose root message is `ts` in `channel`, a channel ID or name, and keeps the thread
+   * to subscribe to again after a reconnect. Throws a Failure naming the thread when the hub refuses.
+   */
   async subscribe(channel, ts) {
     const answer = await this.request({ op: 'subscribe', channel, ts });
     if (!answer.ok) throw new Failure(`the hub could not subscribe to thread ${ts} in ${channel}: ${answer.error}`);

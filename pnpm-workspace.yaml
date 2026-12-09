@@ -2,4 +2,5 @@
 packages:
   - plugins/slack-remote-control
 
+# Minutes a release must have been published before pnpm installs it: three days.
 minimumReleaseAge: 4320

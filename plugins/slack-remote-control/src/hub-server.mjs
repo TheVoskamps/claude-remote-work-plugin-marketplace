@@ -245,8 +245,10 @@ class SocketMode {
  *
  * - `{ op: 'hello', role: 'client' | 'hub', version }` answers `{ ok, version, pid }`.
  * - `{ op: 'post', channel, text, thread_ts? }` answers `{ ok, channel, ts }` or `{ ok: false, error }`.
- * - `{ op: 'subscribe', channel, ts }` answers `{ ok, channel }`; each human reply in the thread then arrives as
- *   `{ op: 'reply', channel, thread_ts, ts, user, text }`.
+ * - `{ op: 'subscribe', channel, ts }` answers `{ ok, channel }` or `{ ok: false, error }`; each human reply in the
+ *   thread then arrives as `{ op: 'reply', channel, thread_ts, ts, user, text }`.
+ *
+ * Any other op answers `{ ok: false, error: 'unknown_op' }`.
  *
  * A newer hub takes over from it with `handover`, answered `accepted`, or `refused` while this hub is handing over
  * to another or still taking over from its own predecessor, and then `claimed` once the newer hub holds the socket
@@ -279,6 +281,8 @@ class Hub {
     });
   }
 
+  // Listens on a temporary socket beside the socket path, then claims the path for it. Rejects when the listen fails
+  // or the claim throws.
   async start() {
     ensureHubDirectory();
     // A name no longer than the socket's own, which is at least `?.sock`, so it binds wherever that one does.
