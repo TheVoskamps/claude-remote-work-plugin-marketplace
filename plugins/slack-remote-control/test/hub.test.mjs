@@ -1,0 +1,269 @@
+import assert from 'node:assert/strict';
+import { linkSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { startMockSlack } from './helpers/mock-slack.mjs';
+import {
+  alive,
+  APP_TOKEN,
+  askHub,
+  BOT_TOKEN,
+  copyPlugin,
+  createSandbox,
+  destroySandbox,
+  PLUGIN_ROOT,
+  start,
+  tokensText,
+  waitFor,
+  writeConfig,
+  writeTokensFile,
+} from './helpers/sandbox.mjs';
+
+const CHANNEL = 'C0ZZZZZZZ';
+const THREAD = '1700000001.000100';
+const ENV_KEYS = ['HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'SLACK_REMOTE_CONTROL_API_URL', 'SLACK_REMOTE_CONTROL_TIME_SCALE'];
+
+function config(extra = '') {
+  return `schema-version: 1
+${extra}workspaces:
+  fablegate:
+    tokens: workspaces/fablegate.yml
+`;
+}
+
+function humanReply(fields = {}) {
+  return { type: 'message', channel: CHANNEL, thread_ts: THREAD, ts: '1800000000.000300', user: 'U0HUMAN01', text: 'hi', ...fields };
+}
+
+describe('the hub', () => {
+  let mock;
+  let sandbox;
+  let clients;
+  let savedEnv;
+
+  // Uses the sandbox for this process, which the hubs its clients start inherit.
+  async function setUp({ configExtra = '', timeScale } = {}) {
+    mock = await startMockSlack({
+      botToken: BOT_TOKEN,
+      appToken: APP_TOKEN,
+      channels: [{ id: CHANNEL, name: 'infra', member: true }],
+    });
+    sandbox = createSandbox({ SLACK_REMOTE_CONTROL_API_URL: mock.url });
+    if (timeScale) sandbox.env.SLACK_REMOTE_CONTROL_TIME_SCALE = timeScale;
+    else delete sandbox.env.SLACK_REMOTE_CONTROL_TIME_SCALE;
+    for (const key of ENV_KEYS) {
+      if (sandbox.env[key] === undefined) delete process.env[key];
+      else process.env[key] = sandbox.env[key];
+    }
+    writeConfig(sandbox, config(configExtra));
+    writeTokensFile(sandbox, 'fablegate', tokensText());
+  }
+
+  async function open(root = PLUGIN_ROOT) {
+    const { HubClient } = await import(pathToFileURL(join(root, 'src', 'lib', 'hub-client.mjs')));
+    const client = await HubClient.open('fablegate');
+    clients.push(client);
+    sandbox.hubPids.add(client.hub.pid);
+    return client;
+  }
+
+  function nextReply(client) {
+    return new Promise((resolve) => client.once('reply', resolve));
+  }
+
+  beforeEach(() => {
+    clients = [];
+    savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+  });
+  afterEach(async () => {
+    for (const client of clients) client.close();
+    await destroySandbox(sandbox, ['fablegate']);
+    await mock.close();
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  test('a client that finds no hub starts one and reaches it within 5 seconds', async () => {
+    await setUp();
+    const started = Date.now();
+    const client = await open();
+    assert.ok(Date.now() - started < 5000);
+    assert.equal(client.hub.version, '0.1.0');
+    assert.equal((await askHub(sandbox, 'fablegate')).pid, client.hub.pid);
+    assert.equal(statSync(sandbox.stateDir).mode & 0o777, 0o700);
+    assert.equal(statSync(join(sandbox.stateDir, 'hub')).mode & 0o777, 0o700);
+  });
+
+  test('two clients starting at once share one hub process', async () => {
+    await setUp();
+    const [first, second] = await Promise.all([open(), open()]);
+    assert.equal(first.hub.pid, second.hub.pid);
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'one Socket Mode connection');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(mock.sockets.length, 1);
+  });
+
+  test('a socket file left by a dead hub is replaced', async () => {
+    await setUp();
+    const hubDirectory = join(sandbox.stateDir, 'hub');
+    mkdirSync(hubDirectory, { recursive: true });
+    const stale = createServer();
+    const bound = join(hubDirectory, '.stale');
+    await new Promise((resolve) => stale.listen(bound, resolve));
+    linkSync(bound, join(hubDirectory, 'fablegate.sock'));
+    unlinkSync(bound);
+    await new Promise((resolve) => stale.close(resolve));
+    const client = await open();
+    assert.equal((await askHub(sandbox, 'fablegate')).pid, client.hub.pid);
+  });
+
+  test('opens Socket Mode once per connection and acknowledges every envelope', async () => {
+    await setUp();
+    await open();
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'a Socket Mode connection');
+    assert.equal(mock.calls('apps.connections.open').length, 1);
+    const ids = [await mock.sendEvent(humanReply()), await mock.sendEvent({ type: 'reaction_added' })];
+    await mock.send({ envelope_id: 'envelope-slash', type: 'slash_commands', payload: {} });
+    await waitFor(() => [...ids, 'envelope-slash'].every((id) => mock.acks.includes(id)), 2000, 'acknowledgements');
+  });
+
+  test('after a disconnect envelope or a closed socket it connects again, backing off from 1 second to 30', async () => {
+    // At this scale 1 second is 20 ms and 30 seconds 600 ms.
+    await setUp({ timeScale: '0.02' });
+    await open();
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'a Socket Mode connection');
+    await mock.send({ type: 'disconnect', reason: 'refresh_requested' });
+    await waitFor(() => mock.calls('apps.connections.open').length === 2, 2000, 'a reconnection');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'the second connection');
+
+    mock.connectionsOpenFailures = 7;
+    const closedAt = Date.now();
+    mock.openSockets()[0].socket.destroy();
+    await waitFor(() => mock.calls('apps.connections.open').length === 10, 10000, 'eight more attempts');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'the third connection');
+    const attempts = mock.calls('apps.connections.open').slice(2).map(({ at }) => at);
+    const waits = [attempts[0] - closedAt, ...attempts.slice(1).map((at, index) => at - attempts[index])];
+    const expected = [20, 40, 80, 160, 320, 600, 600, 600];
+    waits.forEach((wait, index) => {
+      assert.ok(wait >= expected[index] - 5, `wait ${index} was ${wait} ms, expected ${expected[index]}`);
+      assert.ok(wait < expected[index] * 1.5 + 50, `wait ${index} was ${wait} ms, expected ${expected[index]}`);
+    });
+  });
+
+  test('exits once hub-idle-exit minutes pass with no client', async () => {
+    // At this scale a minute is 600 ms.
+    await setUp({ configExtra: 'hub-idle-exit: 1\n', timeScale: '0.01' });
+    const client = await open();
+    const { pid } = client.hub;
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    assert.ok(alive(pid), 'the hub exited while a client was connected');
+    client.close();
+    await waitFor(() => !alive(pid), 3000, 'the idle hub to exit');
+  });
+
+  for (const [label, configExtra] of [
+    ['without hub-idle-exit', ''],
+    ['with hub-idle-exit: 0', 'hub-idle-exit: 0\n'],
+  ]) {
+    test(`never exits for being idle ${label}`, async () => {
+      await setUp({ configExtra, timeScale: '0.01' });
+      const client = await open();
+      client.close();
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      assert.ok(alive(client.hub.pid));
+    });
+  }
+
+  test('exits 1 naming the cause when the tokens file fails a check, and a client relays it', async () => {
+    await setUp();
+    const tokensPath = writeTokensFile(sandbox, 'fablegate', tokensText(), 0o644);
+    const expected = `${tokensPath} is readable by group or others; run chmod 600 on it`;
+    const direct = await start(join(PLUGIN_ROOT, 'src', 'hub.mjs'), ['fablegate'], { env: sandbox.env, cwd: sandbox.root }).done;
+    assert.equal(direct.status, 1);
+    assert.equal(direct.stderr, `slack-remote-control: ${expected}\n`);
+    await assert.rejects(open(), { message: expected });
+  });
+
+  test('a socket path over 103 bytes is refused naming the path and the limit', async () => {
+    await setUp();
+    const env = { ...sandbox.env, XDG_STATE_HOME: join(sandbox.root, 'x'.repeat(100)) };
+    const path = join(env.XDG_STATE_HOME, 'slack-remote-control', 'hub', 'fablegate.sock');
+    const result = await start(join(PLUGIN_ROOT, 'src', 'hub.mjs'), ['fablegate'], { env, cwd: sandbox.root }).done;
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, `slack-remote-control: the hub socket path ${path} is longer than 103 bytes\n`);
+  });
+
+  test('a client of a higher version replaces the hub without a moment lacking a Socket Mode connection', async () => {
+    await setUp();
+    const older = copyPlugin(sandbox, 'v1');
+    const newer = copyPlugin(sandbox, 'v2');
+    const manifest = join(newer, '.claude-plugin', 'plugin.json');
+    writeFileSync(manifest, readFileSync(manifest, 'utf8').replace('"version": "0.1.0"', '"version": "0.2.0"'));
+
+    const oldClient = await open(older);
+    await oldClient.subscribe(CHANNEL, THREAD);
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'the old hub connection');
+    const oldPid = oldClient.hub.pid;
+
+    const newClient = await open(newer);
+    assert.equal(newClient.hub.version, '0.2.0');
+    assert.notEqual(newClient.hub.pid, oldPid);
+    await waitFor(() => !alive(oldPid), 5000, 'the old hub to exit');
+    assert.deepEqual(await askHub(sandbox, 'fablegate'), { id: 1, ok: true, version: '0.2.0', pid: newClient.hub.pid });
+    assert.equal(mock.gaps, 0);
+    assert.equal(mock.openSockets().length, 1);
+
+    const received = nextReply(oldClient);
+    await mock.sendEvent(humanReply());
+    assert.equal((await received).user, 'U0HUMAN01');
+
+    const sameClient = await open(newer);
+    const lowerClient = await open(older);
+    assert.equal(sameClient.hub.pid, newClient.hub.pid);
+    assert.equal(lowerClient.hub.pid, newClient.hub.pid);
+    assert.equal(mock.calls('apps.connections.open').length, 2);
+  });
+
+  test('carries the channel names the old hub had resolved across the replacement', async () => {
+    await setUp();
+    const older = copyPlugin(sandbox, 'v1');
+    const newer = copyPlugin(sandbox, 'v2');
+    const manifest = join(newer, '.claude-plugin', 'plugin.json');
+    writeFileSync(manifest, readFileSync(manifest, 'utf8').replace('"version": "0.1.0"', '"version": "0.2.0"'));
+    const oldClient = await open(older);
+    assert.equal((await oldClient.request({ op: 'post', channel: '#infra', text: 'one' })).channel, CHANNEL);
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'the old hub connection');
+    const newClient = await open(newer);
+    assert.equal((await newClient.request({ op: 'post', channel: 'infra', text: 'two' })).channel, CHANNEL);
+    assert.equal(mock.calls('conversations.list').length, 1);
+  });
+
+  test('a client whose hub is killed starts a hub, subscribes again and receives a later reply', async () => {
+    await setUp();
+    const client = await open();
+    await client.subscribe(CHANNEL, THREAD);
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'a Socket Mode connection');
+    const killedAt = Date.now();
+    process.kill(client.hub.pid, 'SIGKILL');
+    const replacement = await waitFor(async () => {
+      const answer = await askHub(sandbox, 'fablegate');
+      return answer && answer.pid !== client.hub.pid ? answer : null;
+    }, 5000, 'a new hub');
+    assert.ok(alive(replacement.pid));
+    await waitFor(
+      () => mock.openSockets().length === 1 && mock.openSockets()[0].openedAt >= killedAt,
+      5000,
+      () =>
+        `the new hub connection (sockets ${JSON.stringify(mock.sockets.map(({ openedAt, closedAt }) => [openedAt, closedAt]))}, killed at ${killedAt})`,
+    );
+    // The subscription travels on the client's new connection after the hub answers its hello.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const received = nextReply(client);
+    await mock.sendEvent(humanReply());
+    assert.equal((await received).thread_ts, THREAD);
+  });
+});

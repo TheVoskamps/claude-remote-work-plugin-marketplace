@@ -1,0 +1,9 @@
+{
+  "name": "slack-remote-control",
+  "description": "Route a repository or organization to a Slack channel and hold a Claude Code session's conversation there.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Edwin Voskamp",
+    "email": "edwin.claude-remote-work-plugin-marketplace@thevoskam.ps"
+  }
+}

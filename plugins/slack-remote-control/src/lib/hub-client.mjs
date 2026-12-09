@@ -1,0 +1,157 @@
+import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { closeSync, openSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { Failure, PREFIX } from './errors.mjs';
+import { attachLines, tryConnect } from './lines.mjs';
+import { ensureHubDirectory, socketPath } from './paths.mjs';
+import { compareVersions, PLUGIN_ROOT, pluginVersion, sleep } from './plugin.mjs';
+
+const START_TIMEOUT_MS = 5000;
+const REPLACE_TIMEOUT_MS = 15000;
+const RETRY_INTERVAL_MS = 100;
+
+// Starts this plugin's hub detached, with its stderr appended to `<state-dir>/hub/<workspace>.log`, and returns a
+// record of whether and how it exited.
+function startHub(workspace) {
+  const logPath = join(ensureHubDirectory(), `${workspace}.log`);
+  const log = openSync(logPath, 'a', 0o600);
+  const child = spawn(process.execPath, [join(PLUGIN_ROOT, 'src', 'hub.mjs'), workspace], {
+    detached: true,
+    stdio: ['ignore', 'ignore', log],
+  });
+  closeSync(log);
+  child.unref();
+  const started = { logPath, exited: false, status: null };
+  child.on('exit', (code) => Object.assign(started, { exited: true, status: code ?? 1 }));
+  child.on('error', (error) => Object.assign(started, { exited: true, status: 1, error }));
+  return started;
+}
+
+// The hub writes its failure as one prefixed line; a client relays that line as its own failure.
+function hubFailure(started, workspace) {
+  const last = readFileSync(started.logPath, 'utf8').split('\n').filter(Boolean).at(-1);
+  if (last?.startsWith(PREFIX)) return new Failure(last.slice(PREFIX.length).trim());
+  const cause = started.error ? `could not start: ${started.error.message}` : `exited with status ${started.status}`;
+  return new Failure(`the hub for workspace ${workspace} ${cause}`);
+}
+
+/**
+ * A connection to a workspace's hub. `open` reaches the running hub, starting one when none answers and replacing
+ * one older than this plugin. When the connection closes the client connects again the same way and subscribes
+ * again to its threads; a failure to do so is emitted as `error`. Each human reply in a subscribed thread is
+ * emitted as `reply`: `{ channel, thread_ts, ts, user, text }`.
+ */
+export class HubClient extends EventEmitter {
+  #workspace;
+  #path;
+  #version = pluginVersion();
+  #socket = null;
+  #send = null;
+  #adopted = null;
+  #pending = new Map();
+  #nextId = 1;
+  #threads = new Map();
+  #closed = false;
+
+  /** The hub's answer to this client's hello: `{ version, pid }`. */
+  hub = null;
+
+  constructor(workspace) {
+    super();
+    this.#workspace = workspace;
+    this.#path = socketPath(workspace);
+  }
+
+  /** Resolves to a client connected to the workspace's hub, or rejects with a Failure. */
+  static async open(workspace) {
+    const client = new HubClient(workspace);
+    await client.#connect();
+    return client;
+  }
+
+  async #connect() {
+    let deadline = Date.now() + START_TIMEOUT_MS;
+    let started = null;
+    let replacing = false;
+    for (;;) {
+      const socket = await tryConnect(this.#path);
+      if (socket) {
+        const hub = await this.#greet(socket);
+        if (hub && compareVersions(this.#version, hub.version) <= 0) {
+          this.#adopted = socket;
+          this.hub = { version: hub.version, pid: hub.pid };
+          return;
+        }
+        socket.destroy();
+        if (hub && !replacing) {
+          replacing = true;
+          started = startHub(this.#workspace);
+          deadline = Date.now() + REPLACE_TIMEOUT_MS;
+        }
+      } else if (!started) {
+        started = startHub(this.#workspace);
+      }
+      if (started?.exited && started.status !== 0) throw hubFailure(started, this.#workspace);
+      if (Date.now() > deadline) throw new Failure(`no hub for workspace ${this.#workspace} answered on ${this.#path}`);
+      await sleep(RETRY_INTERVAL_MS);
+    }
+  }
+
+  // Resolves to the hub's hello answer, or to null when the socket closes first.
+  #greet(socket) {
+    this.#socket = socket;
+    this.#send = attachLines(socket, (message) => this.#receive(message));
+    socket.on('close', () => this.#lost(socket));
+    return this.request({ op: 'hello', role: 'client', version: this.#version }).catch(() => null);
+  }
+
+  #receive(message) {
+    if (message.op === 'reply') {
+      this.emit('reply', message);
+      return;
+    }
+    const entry = this.#pending.get(message.id);
+    if (!entry) return;
+    this.#pending.delete(message.id);
+    entry.resolve(message);
+  }
+
+  #lost(socket) {
+    for (const [id, entry] of this.#pending) {
+      if (entry.socket !== socket) continue;
+      this.#pending.delete(id);
+      entry.reject(new Failure('the connection to the hub closed'));
+    }
+    if (socket !== this.#adopted || this.#closed) return;
+    this.#adopted = null;
+    this.#connect()
+      .then(() => Promise.all([...this.#threads.values()].map(({ channel, ts }) => this.subscribe(channel, ts))))
+      .catch((error) => this.emit('error', error));
+  }
+
+  /** Sends one request to the hub and resolves to its answer, which carries `ok` and, on failure, `error`. */
+  request(message) {
+    const socket = this.#socket;
+    if (!socket || socket.destroyed) return Promise.reject(new Failure('the connection to the hub closed'));
+    const id = this.#nextId;
+    this.#nextId += 1;
+    return new Promise((resolve, reject) => {
+      this.#pending.set(id, { resolve, reject, socket });
+      this.#send({ ...message, id });
+    });
+  }
+
+  /** Subscribes to the thread whose root message is `ts` in `channel`, a channel ID or name. */
+  async subscribe(channel, ts) {
+    const answer = await this.request({ op: 'subscribe', channel, ts });
+    if (!answer.ok) throw new Failure(`the hub could not subscribe to thread ${ts} in ${channel}: ${answer.error}`);
+    this.#threads.set(`${answer.channel} ${ts}`, { channel: answer.channel, ts });
+  }
+
+  /** Closes the connection for good. */
+  close() {
+    this.#closed = true;
+    this.#socket?.end();
+  }
+}

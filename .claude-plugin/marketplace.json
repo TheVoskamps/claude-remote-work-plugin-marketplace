@@ -1,0 +1,14 @@
+{
+  "name": "thevoskamps-remote-work",
+  "owner": {
+    "name": "Edwin Voskamp",
+    "email": "edwin.claude-remote-work-plugin-marketplace@thevoskam.ps"
+  },
+  "plugins": [
+    {
+      "name": "slack-remote-control",
+      "source": "./plugins/slack-remote-control",
+      "description": "Route a repository or organization to a Slack channel and hold a Claude Code session's conversation there."
+    }
+  ]
+}

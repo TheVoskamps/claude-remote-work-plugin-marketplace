@@ -1,0 +1,201 @@
+// A mock of the Slack Web API and its Socket Mode WebSocket endpoint, on 127.0.0.1, for the plugin's tests.
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+
+const WEBSOCKET_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+function encodeFrame(opcode, payload) {
+  const { length } = payload;
+  let header;
+  if (length < 126) {
+    header = Buffer.from([0x80 | opcode, length]);
+  } else if (length < 65536) {
+    header = Buffer.alloc(4);
+    header[1] = 126;
+    header.writeUInt16BE(length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(length), 2);
+  }
+  header[0] = 0x80 | opcode;
+  return Buffer.concat([header, payload]);
+}
+
+// Splits complete client frames off the front of `buffer`; returns the frames and what is left.
+function decodeFrames(buffer) {
+  const frames = [];
+  let rest = buffer;
+  while (rest.length >= 2) {
+    const opcode = rest[0] & 0x0f;
+    const masked = (rest[1] & 0x80) !== 0;
+    let length = rest[1] & 0x7f;
+    let offset = 2;
+    if (length === 126) {
+      if (rest.length < 4) break;
+      length = rest.readUInt16BE(2);
+      offset = 4;
+    } else if (length === 127) {
+      if (rest.length < 10) break;
+      length = Number(rest.readBigUInt64BE(2));
+      offset = 10;
+    }
+    const mask = masked ? rest.subarray(offset, offset + 4) : null;
+    if (masked) offset += 4;
+    if (rest.length < offset + length) break;
+    const payload = Buffer.from(rest.subarray(offset, offset + length));
+    if (mask) for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4];
+    frames.push({ opcode, payload });
+    rest = rest.subarray(offset + length);
+  }
+  return { frames, rest };
+}
+
+/**
+ * Starts the mock. `channels` lists `{ id, name, member }`; `pageSize` is how many channels a conversations.list
+ * page holds. The returned object records every Web API request, post, acknowledgement and WebSocket, and has
+ * methods to send Socket Mode envelopes.
+ */
+export async function startMockSlack({
+  botToken,
+  appToken,
+  team = 'Fablegate',
+  botUser = 'U0BOTUSER',
+  channels = [],
+  pageSize = 2,
+}) {
+  const mock = {
+    requests: [],
+    posts: [],
+    acks: [],
+    sockets: [],
+    connectionsOpenFailures: 0,
+    // How many times the number of open sockets fell to zero after the first one opened.
+    gaps: 0,
+    url: '',
+  };
+  let nextTs = 1;
+  let nextEnvelope = 1;
+
+  const handlers = {
+    'auth.test': (token) => (token === botToken ? { ok: true, team, user_id: botUser } : { ok: false, error: 'invalid_auth' }),
+    'apps.connections.open': (token) => {
+      if (token !== appToken) return { ok: false, error: 'invalid_auth' };
+      if (mock.connectionsOpenFailures > 0) {
+        mock.connectionsOpenFailures -= 1;
+        return { ok: false, error: 'internal_error' };
+      }
+      return { ok: true, url: `${mock.url.replace(/^http/, 'ws')}link` };
+    },
+    'chat.postMessage': (token, params) => {
+      if (token !== botToken) return { ok: false, error: 'invalid_auth' };
+      const channel = channels.find((candidate) => candidate.id === params.channel);
+      if (!channel) return { ok: false, error: 'channel_not_found' };
+      if (!channel.member) return { ok: false, error: 'not_in_channel' };
+      const ts = `${1700000000 + nextTs}.000100`;
+      nextTs += 1;
+      mock.posts.push({ channel: channel.id, text: params.text, thread_ts: params.thread_ts, ts });
+      return { ok: true, channel: channel.id, ts };
+    },
+    'conversations.list': (token, params) => {
+      if (token !== botToken) return { ok: false, error: 'invalid_auth' };
+      if (params.types !== 'public_channel,private_channel') return { ok: false, error: 'unexpected_types' };
+      const start = Number(params.cursor || 0);
+      const end = start + pageSize;
+      return {
+        ok: true,
+        channels: channels.slice(start, end).map(({ id, name }) => ({ id, name })),
+        response_metadata: { next_cursor: end < channels.length ? String(end) : '' },
+      };
+    },
+  };
+
+  const server = createServer((request, response) => {
+    let body = '';
+    request.setEncoding('utf8');
+    request.on('data', (chunk) => {
+      body += chunk;
+    });
+    request.on('end', () => {
+      const method = new URL(request.url, mock.url).pathname.replace(/^\/api\//, '');
+      const token = (request.headers.authorization ?? '').replace(/^Bearer /, '');
+      const params = Object.fromEntries(new URLSearchParams(body));
+      mock.requests.push({ method, token, params, at: Date.now() });
+      const handler = handlers[method];
+      const answer = handler ? handler(token, params) : { ok: false, error: 'unknown_method' };
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(answer));
+    });
+  });
+
+  server.on('upgrade', (request, socket) => {
+    const accept = createHash('sha1')
+      .update(`${request.headers['sec-websocket-key']}${WEBSOCKET_GUID}`)
+      .digest('base64');
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    const connection = { socket, openedAt: Date.now(), closedAt: null };
+    mock.sockets.push(connection);
+    let buffer = Buffer.alloc(0);
+    socket.on('data', (chunk) => {
+      const { frames, rest } = decodeFrames(Buffer.concat([buffer, chunk]));
+      buffer = rest;
+      for (const { opcode, payload } of frames) {
+        if (opcode === 1) {
+          const message = JSON.parse(payload.toString('utf8'));
+          if (message.envelope_id) mock.acks.push(message.envelope_id);
+        } else if (opcode === 8) {
+          socket.end(encodeFrame(8, payload));
+        } else if (opcode === 9) {
+          socket.write(encodeFrame(10, payload));
+        }
+      }
+    });
+    socket.on('error', () => socket.destroy());
+    // An HTTP server's sockets allow half-open connections, so the peer's FIN alone does not close one.
+    socket.on('end', () => socket.end());
+    socket.on('close', () => {
+      connection.closedAt = Date.now();
+      if (mock.openSockets().length === 0) mock.gaps += 1;
+    });
+    socket.write(encodeFrame(1, Buffer.from(JSON.stringify({ type: 'hello' }))));
+  });
+
+  mock.openSockets = () => mock.sockets.filter((connection) => connection.closedAt === null);
+
+  // Resolves to the most recently opened socket that is still open, waiting up to 5 seconds for one.
+  async function latestSocket() {
+    const deadline = Date.now() + 5000;
+    while (mock.openSockets().length === 0) {
+      if (Date.now() > deadline) throw new Error('no Socket Mode connection is open');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return mock.openSockets().at(-1);
+  }
+
+  /** Sends an envelope to `connection`, or to the most recently opened open socket. */
+  mock.send = async (envelope, connection) => {
+    (connection ?? (await latestSocket())).socket.write(encodeFrame(1, Buffer.from(JSON.stringify(envelope))));
+  };
+
+  /** Sends a message event, as Slack's events_api envelope, and resolves to its envelope_id once sent. */
+  mock.sendEvent = async (event, connection) => {
+    const envelopeId = `envelope-${nextEnvelope}`;
+    nextEnvelope += 1;
+    await mock.send({ envelope_id: envelopeId, type: 'events_api', payload: { event } }, connection);
+    return envelopeId;
+  };
+
+  mock.calls = (method) => mock.requests.filter((request) => request.method === method);
+
+  mock.close = () => {
+    for (const { socket } of mock.sockets) socket.destroy();
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  };
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  mock.url = `http://127.0.0.1:${server.address().port}/api/`;
+  return mock;
+}

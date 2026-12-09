@@ -1,0 +1,180 @@
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { after, before, beforeEach, describe, test } from 'node:test';
+import { startMockSlack } from './helpers/mock-slack.mjs';
+import {
+  APP_TOKEN,
+  BOT_TOKEN,
+  createSandbox,
+  destroySandbox,
+  PLUGIN_ROOT,
+  runScript,
+  start,
+  tokensText,
+  writeTokensFile,
+} from './helpers/sandbox.mjs';
+
+const SCRIPT = join(PLUGIN_ROOT, 'bin', 'slack-remote-control-tokens');
+const IDENTITY = 'workspace fablegate\nteam Fablegate\nbot-user U0BOTUSER\n';
+
+function assertNoToken(...texts) {
+  for (const text of texts) {
+    assert.ok(!text.includes(BOT_TOKEN) && !text.includes(APP_TOKEN), 'a token was printed');
+  }
+}
+
+function save(url, botToken, appToken) {
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ 'bot-token': botToken, 'app-token': appToken }),
+  });
+}
+
+describe('slack-remote-control-tokens', () => {
+  let mock;
+  let sandbox;
+  let tokensPath;
+  const sandboxes = [];
+
+  before(async () => {
+    mock = await startMockSlack({ botToken: BOT_TOKEN, appToken: APP_TOKEN });
+  });
+  beforeEach(() => {
+    sandbox = createSandbox({ SLACK_REMOTE_CONTROL_API_URL: mock.url });
+    sandboxes.push(sandbox);
+    tokensPath = join(sandbox.configDir, 'workspaces', 'fablegate.yml');
+    mock.requests.length = 0;
+  });
+  after(async () => {
+    await mock.close();
+    for (const each of sandboxes) await destroySandbox(each);
+  });
+
+  function startForm(env = sandbox.env) {
+    const run = start(SCRIPT, ['--workspace=fablegate'], { env, cwd: sandbox.root });
+    return run.line(/^form (http:\/\/127\.0\.0\.1:(\d+)\/([0-9a-f]{32}))$/).then((match) => ({ run, url: match[1], match }));
+  }
+
+  test('serves the form only at the printed path and answers 404 elsewhere', async () => {
+    const { run, url, match } = await startForm();
+    const origin = `http://127.0.0.1:${match[2]}`;
+    const form = await fetch(url);
+    assert.equal(form.status, 200);
+    const html = await form.text();
+    assert.equal(html.match(/type="password"/g).length, 2);
+    assert.match(html, /<button type="submit">Save<\/button>/);
+    for (const path of ['/', `/${'0'.repeat(32)}`, `/${match[3]}/x`, '/favicon.ico']) {
+      assert.equal((await fetch(`${origin}${path}`)).status, 404, path);
+    }
+    run.child.kill();
+    await run.done;
+  });
+
+  test('a refused token is shown with Slack error, writes no file, and the form stays usable', async () => {
+    const { run, url } = await startForm();
+    const refusedBot = await (await save(url, 'xoxb-wrong', APP_TOKEN)).text();
+    assert.match(refusedBot, /Slack refused the bot token: invalid_auth/);
+    assert.doesNotMatch(refusedBot, /app-level token: /);
+    const refusedApp = await (await save(url, BOT_TOKEN, 'xapp-wrong')).text();
+    assert.match(refusedApp, /Slack refused the app-level token: invalid_auth/);
+    assert.equal(existsSync(tokensPath), false);
+    assert.equal((await fetch(url)).status, 200);
+    const stored = await save(url, BOT_TOKEN, APP_TOKEN);
+    assert.match(await stored.text(), /are stored/);
+    const result = await run.done;
+    assert.equal(result.status, 0);
+    assert.equal(result.stdout.split('\n').slice(1).join('\n'), IDENTITY);
+  });
+
+  test('a Save with two good tokens writes the tokens file with mode 0600 and prints the identity', async () => {
+    const { run, url } = await startForm();
+    await save(url, BOT_TOKEN, APP_TOKEN);
+    const result = await run.done;
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /^form http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{32}\n/);
+    assert.equal(result.stdout.replace(/^form .*\n/, ''), IDENTITY);
+    assert.equal(statSync(tokensPath).mode & 0o777, 0o600);
+    assert.equal(readFileSync(tokensPath, 'utf8'), tokensText());
+    assert.deepEqual(
+      mock.requests.map(({ method }) => method).sort(),
+      ['apps.connections.open', 'auth.test'],
+    );
+    assertNoToken(result.stdout, result.stderr);
+  });
+
+  test('a second successful Save replaces the tokens file', async () => {
+    writeTokensFile(sandbox, 'fablegate', tokensText('xoxb-old', 'xapp-old'), 0o644);
+    const { run, url } = await startForm();
+    await save(url, BOT_TOKEN, APP_TOKEN);
+    assert.equal((await run.done).status, 0);
+    assert.equal(readFileSync(tokensPath, 'utf8'), tokensText());
+    assert.equal(statSync(tokensPath).mode & 0o777, 0o600);
+  });
+
+  test('exits 3 when an hour passes without a successful Save', async () => {
+    const { run } = await startForm({ ...sandbox.env, SLACK_REMOTE_CONTROL_TIME_SCALE: '0.0005' });
+    const result = await run.done;
+    assert.equal(result.status, 3);
+    assert.equal(result.stderr, 'slack-remote-control: no tokens were saved within one hour\n');
+  });
+
+  test('a workspace name that is not lowercase letters, digits and hyphens serves no form and calls no Slack', async () => {
+    for (const args of [['--workspace=Fable_Gate'], ['--workspace=Fable_Gate', '--check']]) {
+      const result = await runScript('slack-remote-control-tokens', args, { env: sandbox.env, cwd: sandbox.root });
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(
+        result.stderr,
+        'slack-remote-control: workspace name Fable_Gate is not lowercase letters, digits and hyphens\n',
+      );
+    }
+    assert.equal(mock.requests.length, 0);
+  });
+
+  describe('--check', () => {
+    function check() {
+      return runScript('slack-remote-control-tokens', ['--workspace=fablegate', '--check'], {
+        env: sandbox.env,
+        cwd: sandbox.root,
+      });
+    }
+
+    test('prints the identity for stored tokens Slack accepts', async () => {
+      writeTokensFile(sandbox, 'fablegate', tokensText());
+      const result = await check();
+      assert.equal(result.status, 0);
+      assert.equal(result.stdout, IDENTITY);
+      assertNoToken(result.stdout, result.stderr);
+    });
+
+    test('exits 4 naming the missing tokens file', async () => {
+      const result = await check();
+      assert.equal(result.status, 4);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr, `slack-remote-control: there is no tokens file at ${tokensPath}\n`);
+      assert.equal(mock.requests.length, 0);
+    });
+
+    test('exits 1 naming the file when it fails a check', async () => {
+      writeTokensFile(sandbox, 'fablegate', tokensText(), 0o640);
+      const result = await check();
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(
+        result.stderr,
+        `slack-remote-control: ${tokensPath} is readable by group or others; run chmod 600 on it\n`,
+      );
+    });
+
+    test('exits 1 naming the token Slack refuses', async () => {
+      writeTokensFile(sandbox, 'fablegate', tokensText(BOT_TOKEN, 'xapp-revoked'));
+      const result = await check();
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr, 'slack-remote-control: Slack refused the app-level token: invalid_auth\n');
+      assertNoToken(result.stderr);
+    });
+  });
+});
