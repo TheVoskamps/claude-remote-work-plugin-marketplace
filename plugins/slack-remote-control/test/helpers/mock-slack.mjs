@@ -70,6 +70,8 @@ export async function startMockSlack({
     acks: [],
     sockets: [],
     connectionsOpenFailures: 0,
+    // Bodies apps.connections.open answers with, as they stand and with status 200, before it answers normally.
+    connectionsOpenBodies: [],
     // How many times the number of open sockets fell to zero after the first one opened.
     gaps: 0,
     url: '',
@@ -121,6 +123,11 @@ export async function startMockSlack({
       const token = (request.headers.authorization ?? '').replace(/^Bearer /, '');
       const params = Object.fromEntries(new URLSearchParams(body));
       mock.requests.push({ method, token, params, at: Date.now() });
+      if (method === 'apps.connections.open' && token === appToken && mock.connectionsOpenBodies.length > 0) {
+        response.writeHead(200, { 'content-type': 'text/html' });
+        response.end(mock.connectionsOpenBodies.shift());
+        return;
+      }
       const handler = handlers[method];
       const answer = handler ? handler(token, params) : { ok: false, error: 'unknown_method' };
       response.writeHead(200, { 'content-type': 'application/json' });

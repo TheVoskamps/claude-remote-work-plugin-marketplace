@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { closeSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Failure, PREFIX } from './errors.mjs';
 import { attachLines, tryConnect } from './lines.mjs';
@@ -12,25 +12,28 @@ const REPLACE_TIMEOUT_MS = 15000;
 const RETRY_INTERVAL_MS = 100;
 
 // Starts this plugin's hub detached, with its stderr appended to `<state-dir>/hub/<workspace>.log`, and returns a
-// record of whether and how it exited.
+// record of whether and how it exited and of the log's length before the hub wrote to it.
 function startHub(workspace) {
   const logPath = join(ensureHubDirectory(), `${workspace}.log`);
   const log = openSync(logPath, 'a', 0o600);
+  const logOffset = fstatSync(log).size;
   const child = spawn(process.execPath, [join(PLUGIN_ROOT, 'src', 'hub.mjs'), workspace], {
     detached: true,
     stdio: ['ignore', 'ignore', log],
   });
   closeSync(log);
   child.unref();
-  const started = { logPath, exited: false, status: null };
+  const started = { logPath, logOffset, exited: false, status: null };
   child.on('exit', (code) => Object.assign(started, { exited: true, status: code ?? 1 }));
   child.on('error', (error) => Object.assign(started, { exited: true, status: 1, error }));
   return started;
 }
 
-// The hub writes its failure as one prefixed line; a client relays that line as its own failure.
+// The hub writes its failure as one prefixed line; a client relays that line as its own failure. Only what was
+// written after this client started the hub is read, so a line an earlier hub left is never relayed.
 function hubFailure(started, workspace) {
-  const last = readFileSync(started.logPath, 'utf8').split('\n').filter(Boolean).at(-1);
+  const written = readFileSync(started.logPath).subarray(started.logOffset).toString('utf8');
+  const last = written.split('\n').filter(Boolean).at(-1);
   if (last?.startsWith(PREFIX)) return new Failure(last.slice(PREFIX.length).trim());
   const cause = started.error ? `could not start: ${started.error.message}` : `exited with status ${started.status}`;
   return new Failure(`the hub for workspace ${workspace} ${cause}`);

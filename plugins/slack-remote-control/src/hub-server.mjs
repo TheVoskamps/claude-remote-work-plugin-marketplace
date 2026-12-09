@@ -1,5 +1,15 @@
 import { randomBytes } from 'node:crypto';
-import { linkSync, lstatSync, renameSync, unlinkSync } from 'node:fs';
+import {
+  closeSync,
+  fstatSync,
+  linkSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { CHANNEL_ID, loadConfig, normalizeChannel, readTokens } from './lib/config.mjs';
@@ -12,9 +22,10 @@ import { callSlack } from './lib/slack-api.mjs';
 
 const FIRST_RETRY_MS = 1000;
 const LONGEST_RETRY_MS = 30000;
-const PEER_ANSWER_MS = 2000;
+const SOCKET_CLOSE_MS = 2000;
 const SOCKET_MODE_READY_MS = 15000;
 const CLAIM_RETRY_MS = 100;
+const STALE_LOCK_MS = 10000;
 
 function timeout(promise, milliseconds, fallback) {
   return Promise.race([promise, sleep(milliseconds).then(() => fallback)]);
@@ -34,6 +45,68 @@ function removeIfPresent(path) {
     unlinkSync(path);
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
+  }
+}
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+// The lock at `lockPath` as `{ inode, pid, ageMs }`, read through one descriptor so the three belong to one file, or
+// null when there is none.
+function lockHolder(lockPath) {
+  let descriptor;
+  try {
+    descriptor = openSync(lockPath, 'r');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  try {
+    const { ino, mtimeMs } = fstatSync(descriptor);
+    return { inode: ino, pid: Number(readFileSync(descriptor, 'utf8').trim()), ageMs: Date.now() - mtimeMs };
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+/**
+ * Runs `action` while holding `<path>.lock`, so no two hubs interleave their check of the socket path with their
+ * removal and linking of it. The lock is a file naming the holder's PID, created whole by linking it into place,
+ * which fails while another hub holds it. A lock whose PID is not running, or older than any claim takes, is left
+ * by a hub that died holding it and is removed.
+ */
+async function withClaimLock(path, mine, action) {
+  const lockPath = `${path}.lock`;
+  writeFileSync(mine, `${process.pid}\n`, { mode: 0o600 });
+  try {
+    for (;;) {
+      try {
+        linkSync(mine, lockPath);
+        break;
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+      }
+      const holder = lockHolder(lockPath);
+      if (holder && (!processAlive(holder.pid) || holder.ageMs > STALE_LOCK_MS)) {
+        if (inodeAt(lockPath) === holder.inode) removeIfPresent(lockPath);
+        continue;
+      }
+      await sleep(CLAIM_RETRY_MS);
+    }
+    try {
+      return await action();
+    } finally {
+      if (inodeAt(lockPath) === inodeAt(mine)) removeIfPresent(lockPath);
+    }
+  } finally {
+    removeIfPresent(mine);
   }
 }
 
@@ -89,7 +162,14 @@ class SocketMode {
       this.#retry();
       return;
     }
-    const socket = new WebSocket(answer.url);
+    let socket;
+    try {
+      socket = new WebSocket(answer.url);
+    } catch {
+      // A url WebSocket refuses, such as one that is missing or not a URL, is a failed attempt like any other.
+      this.#retry();
+      return;
+    }
     this.#socket = socket;
     let lost = false;
     const lose = () => {
@@ -138,7 +218,7 @@ class SocketMode {
     if (!socket || socket.readyState === WebSocket.CLOSED) return Promise.resolve();
     const closed = new Promise((resolve) => socket.addEventListener('close', resolve));
     socket.close();
-    return timeout(closed, PEER_ANSWER_MS);
+    return timeout(closed, SOCKET_CLOSE_MS);
   }
 }
 
@@ -163,7 +243,8 @@ class Hub {
     this.version = pluginVersion();
     this.clients = new Set();
     this.subscribers = new Map();
-    // Replies held for threads the previous hub's clients had subscribed to, until a client subscribes again.
+    // Replies held for threads the previous hub's clients had subscribed to, or it held replies for, until a client
+    // subscribes again; a handover passes them on.
     this.orphans = new Map();
     this.channels = new Map();
     // Replies that arrive during a takeover before the previous hub's state, which says which threads to keep.
@@ -190,16 +271,21 @@ class Hub {
   }
 
   // Puts this hub on the socket path: exits when a hub of this version or newer answers there, takes over from an
-  // older one, and otherwise links its socket to the path, after removing a socket file nobody answers on.
+  // older one, and otherwise links its socket to the path, after removing a socket file nobody answers on. A peer
+  // that accepts the connection is live however long it takes to answer; only a connection that fails makes the
+  // socket file one nobody answers on, and that is checked again under the claim lock before the file is replaced.
   async claim(temporary) {
     for (;;) {
-      const inode = inodeAt(this.path);
       const peer = await tryConnect(this.path);
       if (peer) {
         const queue = messageQueue(peer);
         queue.send({ id: 1, op: 'hello', role: 'hub', version: this.version });
-        const hello = await timeout(queue.next(), PEER_ANSWER_MS, null);
-        if (hello?.version) {
+        const hello = await queue.next();
+        if (hello && !hello.version) {
+          peer.destroy();
+          throw new Failure(`something other than a hub answers on ${this.path}`);
+        }
+        if (hello) {
           if (compareVersions(this.version, hello.version) <= 0) {
             peer.destroy();
             removeIfPresent(temporary);
@@ -207,18 +293,23 @@ class Hub {
             return;
           }
           if (await this.takeOver(peer, queue, temporary)) return;
-          await sleep(CLAIM_RETRY_MS);
-          continue;
         }
+        // The peer closed the connection without answering, or refused the handover; look at the path again.
         peer.destroy();
+        await sleep(CLAIM_RETRY_MS);
+        continue;
       }
-      if (inode !== null && inodeAt(this.path) === inode) removeIfPresent(this.path);
-      try {
+      const linked = await withClaimLock(this.path, `${temporary}.lock`, async () => {
+        const again = await tryConnect(this.path);
+        if (again) {
+          again.destroy();
+          return false;
+        }
+        removeIfPresent(this.path);
         linkSync(temporary, this.path);
-      } catch (error) {
-        if (error.code === 'EEXIST') continue;
-        throw error;
-      }
+        return true;
+      });
+      if (!linked) continue;
       removeIfPresent(temporary);
       this.socketMode.start();
       this.scheduleIdleExit();
@@ -257,12 +348,26 @@ class Hub {
       if (message.op === 'state') this.adopt(message);
       else if (message.op === 'event') this.onEvent(message.event);
     }
-    this.early = null;
+    this.releaseEarly();
   }
 
-  adopt({ channels, threads }) {
-    for (const [name, id] of channels) this.channels.set(name, id);
-    for (const key of threads) if (!this.subscribers.get(key)?.size) this.orphans.set(key, []);
+  // Takes over the previous hub's state: the channel names it resolved, the threads its clients had subscribed to or
+  // it held replies for, and those held replies. A hub that has itself handed over since passes the state on.
+  adopt({ channels, threads, held = [] }) {
+    if (this.successor) {
+      this.successor({ op: 'state', channels, threads, held });
+    } else {
+      for (const [name, id] of channels) this.channels.set(name, id);
+      for (const key of threads) {
+        if (!this.subscribers.get(key)?.size && !this.orphans.has(key)) this.orphans.set(key, []);
+      }
+      for (const [key, events] of held) for (const event of events) this.deliver(key, event);
+    }
+    this.releaseEarly();
+  }
+
+  // Handles the replies held back until the previous hub's state arrived, or until it went without sending any.
+  releaseEarly() {
     const early = this.early ?? [];
     this.early = null;
     for (const event of early) this.onEvent(event);
@@ -270,15 +375,20 @@ class Hub {
 
   onEvent(event) {
     if (!isHumanReply(event)) return;
-    if (this.successor) {
-      this.successor({ op: 'event', event });
-      return;
-    }
+    // Held back before forwarding too, so a successor gets the previous hub's state before replies in its threads.
     if (this.early) {
       this.early.push(event);
       return;
     }
-    const key = threadKey(event.channel, event.thread_ts);
+    if (this.successor) {
+      this.successor({ op: 'event', event });
+      return;
+    }
+    this.deliver(threadKey(event.channel, event.thread_ts), event);
+  }
+
+  // Sends a reply to the thread's subscribers, or holds it when the thread has none.
+  deliver(key, event) {
     const subscribers = this.subscribers.get(key);
     if (!subscribers?.size) {
       this.orphans.get(key)?.push(event);
@@ -355,7 +465,12 @@ class Hub {
   }
 
   async handOff(connection) {
-    connection.send({ op: 'state', channels: [...this.channels], threads: [...this.subscribers.keys()] });
+    connection.send({
+      op: 'state',
+      channels: [...this.channels],
+      threads: [...new Set([...this.subscribers.keys(), ...this.orphans.keys()])],
+      held: [...this.orphans].filter(([, events]) => events.length > 0),
+    });
     this.successor = connection.send;
     for (const client of this.clients) client.socket.destroy();
     this.server.close();

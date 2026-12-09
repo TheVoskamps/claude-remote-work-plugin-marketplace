@@ -4,6 +4,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { messageQueue, tryConnect } from '../src/lib/lines.mjs';
 import { startMockSlack } from './helpers/mock-slack.mjs';
 import {
   alive,
@@ -121,6 +122,48 @@ describe('the hub', () => {
     assert.equal((await askHub(sandbox, 'fablegate')).pid, client.hub.pid);
   });
 
+  test('hubs started at once on a socket file left by a dead hub end as one hub', async () => {
+    await setUp();
+    const hubDirectory = join(sandbox.stateDir, 'hub');
+    mkdirSync(hubDirectory, { recursive: true });
+    const stale = createServer();
+    const bound = join(hubDirectory, '.stale');
+    await new Promise((resolve) => stale.listen(bound, resolve));
+    linkSync(bound, join(hubDirectory, 'fablegate.sock'));
+    unlinkSync(bound);
+    await new Promise((resolve) => stale.close(resolve));
+    const runs = Array.from({ length: 6 }, () =>
+      start(join(PLUGIN_ROOT, 'src', 'hub.mjs'), ['fablegate'], { env: sandbox.env, cwd: sandbox.root }),
+    );
+    for (const { child } of runs) sandbox.hubPids.add(child.pid);
+    await waitFor(() => runs.filter(({ child }) => child.exitCode === null).length === 1, 5000, 'one hub left');
+    const survivor = runs.find(({ child }) => child.exitCode === null);
+    for (const { child } of runs) if (child !== survivor.child) assert.equal(child.exitCode, 0);
+    assert.equal((await askHub(sandbox, 'fablegate')).pid, survivor.child.pid);
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'a Socket Mode connection');
+    assert.equal(mock.sockets.length, 1);
+  });
+
+  test('a live hub that answers slowly is left on the socket and the starting hub exits 0', async () => {
+    await setUp();
+    const hubDirectory = join(sandbox.stateDir, 'hub');
+    mkdirSync(hubDirectory, { recursive: true, mode: 0o700 });
+    const path = join(hubDirectory, 'fablegate.sock');
+    const slow = createServer((socket) => {
+      const queue = messageQueue(socket);
+      queue.next().then((hello) => {
+        setTimeout(() => queue.send({ id: hello.id, ok: true, version: '0.1.0', pid: 1 }), 3000);
+      });
+    });
+    await new Promise((resolve) => slow.listen(path, resolve));
+    const inode = statSync(path).ino;
+    const result = await start(join(PLUGIN_ROOT, 'src', 'hub.mjs'), ['fablegate'], { env: sandbox.env, cwd: sandbox.root }).done;
+    assert.equal(result.status, 0);
+    assert.equal(statSync(path).ino, inode);
+    assert.equal(mock.calls('apps.connections.open').length, 0);
+    await new Promise((resolve) => slow.close(resolve));
+  });
+
   test('opens Socket Mode once per connection and acknowledges every envelope', async () => {
     await setUp();
     await open();
@@ -152,6 +195,15 @@ describe('the hub', () => {
       assert.ok(wait >= expected[index] - 5, `wait ${index} was ${wait} ms, expected ${expected[index]}`);
       assert.ok(wait < expected[index] * 1.5 + 50, `wait ${index} was ${wait} ms, expected ${expected[index]}`);
     });
+  });
+
+  test('an apps.connections.open answer that is not JSON, or a url WebSocket refuses, is retried like a failure', async () => {
+    await setUp({ timeScale: '0.02' });
+    mock.connectionsOpenBodies.push('<html>proxy</html>', JSON.stringify({ ok: true, url: 'not a url' }), 'null');
+    const client = await open();
+    await waitFor(() => mock.calls('apps.connections.open').length === 4, 5000, 'three retries');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'a Socket Mode connection');
+    assert.ok(alive(client.hub.pid));
   });
 
   test('exits once hub-idle-exit minutes pass with no client', async () => {
@@ -186,6 +238,16 @@ describe('the hub', () => {
     assert.equal(direct.status, 1);
     assert.equal(direct.stderr, `slack-remote-control: ${expected}\n`);
     await assert.rejects(open(), { message: expected });
+  });
+
+  test('a client relays only what the hub it started wrote, never a line an earlier hub left in the log', async () => {
+    await setUp();
+    const broken = copyPlugin(sandbox, 'broken');
+    writeFileSync(join(broken, 'src', 'hub.mjs'), 'process.exit(2);\n');
+    const hubDirectory = join(sandbox.stateDir, 'hub');
+    mkdirSync(hubDirectory, { recursive: true, mode: 0o700 });
+    writeFileSync(join(hubDirectory, 'fablegate.log'), 'slack-remote-control: a cause from an earlier hub\n');
+    await assert.rejects(open(broken), { message: 'the hub for workspace fablegate exited with status 2' });
   });
 
   test('a socket path over 103 bytes is refused naming the path and the limit', async () => {
@@ -240,6 +302,41 @@ describe('the hub', () => {
     const newClient = await open(newer);
     assert.equal((await newClient.request({ op: 'post', channel: 'infra', text: 'two' })).channel, CHANNEL);
     assert.equal(mock.calls('conversations.list').length, 1);
+  });
+
+  test('a reply held for a thread with no subscriber survives two replacements', async () => {
+    await setUp();
+    const versions = ['0.1.0', '0.2.0', '0.3.0'].map((version) => {
+      const root = copyPlugin(sandbox, `v${version}`);
+      const manifest = join(root, '.claude-plugin', 'plugin.json');
+      writeFileSync(manifest, readFileSync(manifest, 'utf8').replace('"version": "0.1.0"', `"version": "${version}"`));
+      return root;
+    });
+
+    // A client's `hub` follows it to the hub it reconnects to, so each hub's PID is kept as it opens.
+    const firstPid = (await open(versions[0])).hub.pid;
+    // A subscriber that never reconnects, so the thread has none on the hub that takes over.
+    const raw = await tryConnect(join(sandbox.stateDir, 'hub', 'fablegate.sock'));
+    const queue = messageQueue(raw);
+    queue.send({ id: 1, op: 'hello', role: 'client', version: '0.1.0' });
+    await queue.next();
+    queue.send({ id: 2, op: 'subscribe', channel: CHANNEL, ts: THREAD });
+    assert.equal((await queue.next()).ok, true);
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'the first hub connection');
+
+    const secondPid = (await open(versions[1])).hub.pid;
+    await waitFor(() => !alive(firstPid), 5000, 'the first hub to exit');
+    await mock.sendEvent(humanReply());
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    const third = await open(versions[2]);
+    await waitFor(() => !alive(secondPid), 5000, 'the second hub to exit');
+    const received = nextReply(third);
+    await third.subscribe(CHANNEL, THREAD);
+    const lost = new Promise((resolve, reject) => {
+      setTimeout(() => reject(new Error('the held reply was lost')), 2000).unref();
+    });
+    assert.equal((await Promise.race([received, lost])).user, 'U0HUMAN01');
   });
 
   test('a client whose hub is killed starts a hub, subscribes again and receives a later reply', async () => {

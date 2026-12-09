@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { get as httpGet } from 'node:http';
 import { join } from 'node:path';
 import { after, before, beforeEach, describe, test } from 'node:test';
 import { startMockSlack } from './helpers/mock-slack.mjs';
@@ -29,6 +30,16 @@ function save(url, botToken, appToken) {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ 'bot-token': botToken, 'app-token': appToken }),
+  });
+}
+
+function rawStatus(port, path) {
+  return new Promise((resolve, reject) => {
+    const request = httpGet({ host: '127.0.0.1', port, path }, (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    });
+    request.on('error', reject);
   });
 }
 
@@ -68,6 +79,12 @@ describe('slack-remote-control-tokens', () => {
     for (const path of ['/', `/${'0'.repeat(32)}`, `/${match[3]}/x`, '/favicon.ico']) {
       assert.equal((await fetch(`${origin}${path}`)).status, 404, path);
     }
+    // fetch normalizes a path before sending it, so these go out as written through node:http.
+    const secret = match[3];
+    for (const path of ['//', `/./${secret}`, `//x/${secret}`, `/${secret}/../${secret}`, `/%2E/${secret}`]) {
+      assert.equal(await rawStatus(Number(match[2]), path), 404, path);
+    }
+    assert.equal((await fetch(url)).status, 200);
     run.child.kill();
     await run.done;
   });

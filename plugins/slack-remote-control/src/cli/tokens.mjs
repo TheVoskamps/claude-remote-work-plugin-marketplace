@@ -135,7 +135,8 @@ function serveForm(workspace, path) {
     }
 
     server.on('request', (request, response) => {
-      if (new URL(request.url, 'http://127.0.0.1').pathname !== `/${secret}`) {
+      // The request target is compared as sent, never parsed or normalized, so only the printed path reaches the form.
+      if (request.url.split('?')[0] !== `/${secret}`) {
         send(response, 404, page('Not found', ''));
       } else if (request.method === 'GET') {
         send(response, 200, formPage(workspace, []));
