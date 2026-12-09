@@ -30,6 +30,9 @@
 #     non-exact literal -- GREEN when resolved, RED when unresolved.
 #   - Nested tracked pnpm-workspace.yaml roots go RED, independently of
 #     catalogs and of declared dependencies.
+#   - A failing manifest's `::error` names the kinds of violation it
+#     carries, and the FAILED: summary counts repo-shape failures apart
+#     from manifest failures.
 #
 # The gate discovers manifests via `git ls-files`, so each fixture lives
 # in its own throwaway git repo with the relevant files committed.
@@ -83,6 +86,24 @@ run_case() {
   else
     fail=$((fail + 1))
     echo "FAIL [$name] expected exit $expected, got $actual"
+    echo "----- gate output -----"
+    echo "$out"
+    echo "-----------------------"
+  fi
+}
+
+# expect_line <name> <repo-dir> <mode> <line> -- the gate's output
+# carries <line> as a whole line, verbatim.
+expect_line() {
+  local name="$1" repo="$2" mode="$3" line="$4"
+  local out
+  out=$(cd "$repo" && bash "$GATE" "$mode" 2>&1)
+  if printf '%s\n' "$out" | grep -Fxq -- "$line"; then
+    pass=$((pass + 1))
+    echo "PASS [$name]"
+  else
+    fail=$((fail + 1))
+    echo "FAIL [$name] expected the line: $line"
     echo "----- gate output -----"
     echo "$out"
     echo "-----------------------"
@@ -498,10 +519,9 @@ JSON
 commit_all "$R"
 run_case "npm: catalog entry with trailing inline comment (green)" 0 "$R" npm
 
-# Red (issue #49): a `catalog:` reference to the DEFAULT catalog that
-# the covering pnpm-workspace.yaml never defines at all must be a
-# violation, not a silent exemption -- the old code exempted every
-# `catalog:` spec unconditionally, whether or not it resolved.
+# Red: a bare `catalog:` reference to the DEFAULT catalog,
+# in a workspace whose pnpm-workspace.yaml defines no default
+# `catalog:`, must be a violation, not a silent exemption.
 R="$TMP/npm-catalog-undefined-default"; git_init_repo "$R"
 writef "$R/package.json" <<'JSON'
 {
@@ -519,7 +539,7 @@ YAML
 writef "$R/packages/foo/package.json" <<'JSON'
 {
   "name": "foo",
-  "dependencies": { "react": "catalog:nonexistent" }
+  "dependencies": { "react": "catalog:" }
 }
 JSON
 commit_all "$R"
@@ -823,11 +843,9 @@ JSON
 commit_all "$R"
 run_case "npm: single pnpm workspace root, not nested (green)" 0 "$R" npm
 
-# Red (issue #49): a member manifest whose workspace root is absent
-# from the tracked tree entirely (no pnpm-workspace.yaml anywhere) but
-# still declares deps normally -- manifests declaring NO dependencies
-# still exercise the standalone nested-roots check even without any
-# catalog reference in the repo.
+# Red: a root pnpm-workspace.yaml and a nested one under
+# packages/nested/, with no manifest declaring dependencies -- the
+# standalone nested-roots check still fires.
 R="$TMP/npm-nested-roots-no-deps"; git_init_repo "$R"
 writef "$R/package.json" <<'JSON'
 {
@@ -1049,6 +1067,160 @@ run_case "pip: no manifests (green)" 0 "$R" pip
 run_case "actions: no manifests (green)" 0 "$R" actions
 run_case "docker: no manifests (green)" 0 "$R" docker
 run_case "go: no manifests (green)" 0 "$R" go
+
+# =====================================================================
+# error messages: per-manifest violation kinds and the FAILED: summary
+# =====================================================================
+
+expect_line "message: npm caret is non-exact" "$TMP/npm-caret" npm \
+  "::error file=package.json::Pin check failed for package.json: non-exact"
+expect_line "message: unresolved catalog ref alone" "$TMP/npm-catalog-undefined-default" npm \
+  "::error file=packages/foo/package.json::Pin check failed for packages/foo/package.json: unresolved catalog reference"
+expect_line "message: missing lockfile alone" "$TMP/npm-nolock" npm \
+  "::error file=package.json::Pin check failed for package.json: missing lockfile"
+expect_line "message: actions floating tag is non-exact" "$TMP/actions-float" actions \
+  "::error file=.github/workflows/ci.yml::Pin check failed for .github/workflows/ci.yml: non-exact"
+expect_line "message: docker tag without digest is non-exact" "$TMP/docker-latest" docker \
+  "::error file=Dockerfile::Pin check failed for Dockerfile: non-exact"
+expect_line "message: go floating replace is non-exact" "$TMP/go-float" go \
+  "::error file=go.mod::Pin check failed for go.mod: non-exact"
+
+# pip: an unparseable requirement alone.
+R="$TMP/pip-unparseable"; git_init_repo "$R"
+writef "$R/requirements.txt" <<'TXT'
+===1.0
+TXT
+commit_all "$R"
+run_case "pip: unparseable requirement (red)" 1 "$R" pip
+expect_line "message: unparseable alone" "$R" pip \
+  "::error file=requirements.txt::Pin check failed for requirements.txt: unparseable"
+
+# pip: a URL reference, a bare name and an unparseable requirement in
+# one manifest -- the first two are non-exact.
+R="$TMP/pip-mixed"; git_init_repo "$R"
+writef "$R/requirements.txt" <<'TXT'
+===1.0
+boto3 @ https://example.com/boto3.tar.gz
+requests
+TXT
+commit_all "$R"
+expect_line "message: pip URL + bare name + unparseable" "$R" pip \
+  "::error file=requirements.txt::Pin check failed for requirements.txt: non-exact, unparseable"
+
+# docker: a build-arg image is non-exact.
+R="$TMP/docker-build-arg"; git_init_repo "$R"
+writef "$R/Dockerfile" <<'DOCKER'
+ARG BASE
+FROM ${BASE}
+DOCKER
+commit_all "$R"
+expect_line "message: docker build-arg image is non-exact" "$R" docker \
+  "::error file=Dockerfile::Pin check failed for Dockerfile: non-exact"
+
+# npm: a caret, an unresolved catalog reference and no lockfile in one
+# manifest -- each kind listed once, in the fixed order.
+R="$TMP/npm-mixed-kinds"; git_init_repo "$R"
+writef "$R/package.json" <<'JSON'
+{
+  "name": "mixed",
+  "dependencies": { "left-pad": "^1.3.0", "lodash": "~4.17.21", "react": "catalog:" }
+}
+JSON
+commit_all "$R"
+expect_line "message: several kinds, each once, in order" "$R" npm \
+  "::error file=package.json::Pin check failed for package.json: non-exact, unresolved catalog reference, missing lockfile"
+
+# npm: a spec quoting another kind's detail text, or breaking the line
+# to start a forged VIOLATION line, is non-exact alone.
+R="$TMP/npm-spec-mimics-kind"; git_init_repo "$R"
+writef "$R/package.json" <<'JSON'
+{
+  "name": "mimic",
+  "dependencies": { "left-pad": "1\" (unresolved catalog reference -- x" }
+}
+JSON
+writef "$R/package-lock.json" <<'JSON'
+{ "name": "mimic", "lockfileVersion": 3 }
+JSON
+commit_all "$R"
+expect_line "message: spec quoting the catalog detail is non-exact alone" "$R" npm \
+  "::error file=package.json::Pin check failed for package.json: non-exact"
+R="$TMP/npm-spec-forges-line"; git_init_repo "$R"
+writef "$R/package.json" <<'JSON'
+{
+  "name": "forge",
+  "dependencies": { "left-pad": "1\nVIOLATION[lockfile]: x" }
+}
+JSON
+writef "$R/package-lock.json" <<'JSON'
+{ "name": "forge", "lockfileVersion": 3 }
+JSON
+commit_all "$R"
+expect_line "message: spec with a line break is non-exact alone" "$R" npm \
+  "::error file=package.json::Pin check failed for package.json: non-exact"
+
+# npm: a malformed package.json fails the check with no VIOLATION line;
+# the classifier's own error stays inside that manifest's log group.
+R="$TMP/npm-malformed"; git_init_repo "$R"
+writef "$R/package.json" <<'JSON'
+{ "name": "malformed",
+JSON
+commit_all "$R"
+expect_line "message: malformed manifest" "$R" npm \
+  "::error file=package.json::Pin check failed for package.json: pin check failed"
+group_out=$(cd "$R" && bash "$GATE" npm 2>&1 \
+  | awk '/^::group::npm pin check: package\.json$/ { g = 1; next } /^::endgroup::$/ { g = 0 } g')
+if printf '%s\n' "$group_out" | grep -q 'JSONDecodeError'; then
+  pass=$((pass + 1))
+  echo "PASS [message: malformed manifest's error stays in its log group]"
+else
+  fail=$((fail + 1))
+  echo "FAIL [message: malformed manifest's error stays in its log group]"
+  echo "----- package.json log group -----"
+  echo "$group_out"
+  echo "----------------------------------"
+fi
+
+# Summary: a manifest failure alone.
+expect_line "summary: manifest failures only" "$TMP/npm-caret" npm \
+  "FAILED: 1 of 1 npm manifest(s) failing the pin check:"
+
+# Summary: a repo-shape failure alone, with manifests present.
+expect_line "summary: repo-shape failure only" "$TMP/npm-nested-roots-no-deps" npm \
+  "FAILED: 1 repo-shape violation(s):"
+
+# Summary: nested roots and one failing manifest are counted apart.
+R="$TMP/npm-nested-roots-one-bad"; git_init_repo "$R"
+writef "$R/package.json" <<'JSON'
+{
+  "name": "root",
+  "private": true
+}
+JSON
+writef "$R/pnpm-workspace.yaml" <<'YAML'
+packages:
+  - 'packages/*'
+YAML
+writef "$R/pnpm-lock.yaml" <<'YAML'
+lockfileVersion: '9.0'
+YAML
+writef "$R/packages/nested/pnpm-workspace.yaml" <<'YAML'
+packages:
+  - 'apps/*'
+YAML
+writef "$R/packages/nested/pnpm-lock.yaml" <<'YAML'
+lockfileVersion: '9.0'
+YAML
+writef "$R/packages/nested/package.json" <<'JSON'
+{
+  "name": "nested-root",
+  "dependencies": { "left-pad": "^1.3.0" }
+}
+JSON
+commit_all "$R"
+run_case "npm: nested roots + one failing manifest (red)" 1 "$R" npm
+expect_line "summary: repo-shape and manifest failures counted apart" "$R" npm \
+  "FAILED: 1 repo-shape violation(s) and 1 of 2 npm manifest(s) failing the pin check:"
 
 # =====================================================================
 # Summary

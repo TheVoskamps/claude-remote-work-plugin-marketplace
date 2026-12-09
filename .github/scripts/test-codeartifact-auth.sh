@@ -15,13 +15,22 @@
 #     (d) https:// prefixed endpoint       -- same parse result as (c)
 #     (e) endpoint with no trailing slash  -- path normalised to end in /
 #     (f) domain containing hyphens        -- split at the ACCOUNT, not the hyphen
-#     (g) two lines                        -- fail: more than one endpoint
-#     (h) two pairs on one line            -- fail: more than one endpoint
+#     (g) two lines                        -- fail: more than one line
+#     (h) two pairs on one line            -- fail: too many fields
 #     (i) non-CodeArtifact host            -- fail
 #     (j) endpoint with no path            -- fail
 #     (k) malformed role ARN               -- fail
-#     (l) value containing a glob          -- field count is the operator's,
+#                                             (every parse failure states the
+#                                             expected shape and quotes the
+#                                             value, with no count)
+#     (l) value containing a glob          -- fields are the operator's,
 #                                             not the working directory's
+#     (r) third field, a valid npm scope   -- emitted as `scope`
+#     (s) third field, not an npm scope    -- fail, naming the value
+#     (v) two scopes                       -- fail: too many fields, not
+#                                             called a second endpoint
+#     (w) second endpoint as third field   -- fail: not an npm scope, not
+#                                             called a second endpoint
 #   configure
 #     (m) happy path                       -- writes $RUNNER_TEMP/.npmrc, exports
 #                                             NPM_CONFIG_USERCONFIG + yarn env,
@@ -33,6 +42,12 @@
 #     (p) GITHUB_ENV unset                 -- fail, write nothing, no AWS call
 #     (q) run twice                        -- idempotent, unrelated lines kept,
 #                                             ANOTHER registry's credential kept
+#     (t) with a scope                     -- @<scope>:registry= + auth line, no
+#                                             bare registry=, no yarn Berry,
+#                                             and a warning annotation saying so
+#     (u) with a scope, run twice          -- same-scope and endpoint lines
+#                                             replaced, bare registry= and
+#                                             another scope's lines kept
 #
 # Exit codes:
 #   0 -- all cases pass
@@ -130,9 +145,9 @@ git_init_repo() {
 # Run `configure` with cwd `$1` and RUNNER_TEMP `$2`. Sets CONF_STATUS,
 # CONF_LOG, CONF_ENV_FILE and CONF_NPMRC. A third argument of `no-env`
 # runs with GITHUB_ENV unset, and a RUNNER_TEMP of `-` runs with
-# RUNNER_TEMP unset.
+# RUNNER_TEMP unset. A fourth argument is passed as CA_SCOPE.
 run_configure() {
-  local dir="$1" runner_temp="$2" mode="${3:-}" logfile
+  local dir="$1" runner_temp="$2" mode="${3:-}" scope="${4:-}" logfile
   logfile="$(mktemp "$TMP/conflog.XXXXXX")"
   CONF_ENV_FILE="$dir/github-env"
   : > "$CONF_ENV_FILE"
@@ -146,6 +161,7 @@ run_configure() {
     export CA_DOMAIN="my_domain"
     export CA_DOMAIN_OWNER="111122223333"
     export CA_REGION="us-west-2"
+    export CA_SCOPE="$scope"
     if [ "$runner_temp" = "-" ]; then
       unset RUNNER_TEMP
     else
@@ -199,6 +215,32 @@ expect_match() {
   esac
 }
 
+expect_exact() {
+  local case_name="$1" got="$2" want="$3"
+  if [ "$got" = "$want" ]; then
+    ok "$case_name"
+  else
+    bad "$case_name" "expected:
+$want
+got:
+$got"
+  fi
+}
+
+# A parse failure states the expected shape, quotes the value, and
+# neither counts the fields or lines nor guesses that a surplus field
+# was a second endpoint.
+expect_shape_error() {
+  local case_name="$1" log="$2" value="$3"
+  expect_match "$case_name" "$log" "'<endpoint> <role-arn> [@<scope>]'"
+  expect_match "$case_name" "$log" "'$value'"
+  if [[ "$log" =~ [0-9]+\ (field|endpoint|line)s? ]] || [[ "$log" == *"second endpoint"* ]]; then
+    bad "$case_name" "states a count or a second endpoint: $log"
+  else
+    ok "$case_name: states no count and no second endpoint"
+  fi
+}
+
 VALID_HOST="my_domain-111122223333.d.codeartifact.us-west-2.amazonaws.com"
 VALID_ARN="arn:aws:iam::111122223333:role/gh-actions-ca-releases-read"
 
@@ -242,6 +284,12 @@ assert_parsed "c: one entry" domain "my_domain"
 assert_parsed "c: one entry" domain_owner "111122223333"
 assert_parsed "c: one entry" region "us-west-2"
 assert_parsed "c: one entry" role_arn "$VALID_ARN"
+assert_parsed "c: one entry" scope ""
+if printf '%s\n' "$PARSE_OUT" | grep -qx 'scope='; then
+  ok "c: one entry: emits an empty scope output"
+else
+  bad "c: one entry" "expected a 'scope=' output line, got: $PARSE_OUT"
+fi
 
 # ---------------------------------------------------------------
 # (d) https:// prefixed endpoint parses identically
@@ -268,19 +316,67 @@ assert_parsed "f: hyphenated domain" domain_owner "111122223333"
 assert_parsed "f: hyphenated domain" region "eu-west-1"
 
 # ---------------------------------------------------------------
-# (g) Two lines -> more than one endpoint
+# (g) Two lines -> more than one line
 # ---------------------------------------------------------------
 run_parse "$VALID_HOST/npm/releases/ $VALID_ARN
 $VALID_HOST/npm/candidates/ $VALID_ARN"
 expect_status "g: two lines" 1 "$PARSE_STATUS"
-expect_match "g: two lines" "$PARSE_LOG" "names 2 endpoints"
+expect_match "g: two lines" "$PARSE_LOG" "more than one line"
+expect_shape_error "g: two lines" "$PARSE_LOG" "$VALID_HOST/npm/releases/ $VALID_ARN
+$VALID_HOST/npm/candidates/ $VALID_ARN"
 
 # ---------------------------------------------------------------
-# (h) Two pairs on one line -> more than one endpoint
+# (h) Two pairs on one line -> too many fields
 # ---------------------------------------------------------------
 run_parse "$VALID_HOST/npm/releases/ $VALID_ARN $VALID_HOST/npm/candidates/ $VALID_ARN"
 expect_status "h: two pairs on one line" 1 "$PARSE_STATUS"
-expect_match "h: two pairs on one line" "$PARSE_LOG" "exactly one endpoint per repo"
+expect_match "h: two pairs on one line" "$PARSE_LOG" "too many fields"
+expect_shape_error "h: two pairs on one line" "$PARSE_LOG" \
+  "$VALID_HOST/npm/releases/ $VALID_ARN $VALID_HOST/npm/candidates/ $VALID_ARN"
+
+# ---------------------------------------------------------------
+# (v) Two scopes on one line -> too many fields, and not reported as a
+#     second endpoint
+# ---------------------------------------------------------------
+run_parse "$VALID_HOST/npm/releases/ $VALID_ARN @a @b"
+expect_status "v: two scopes" 1 "$PARSE_STATUS"
+expect_match "v: two scopes" "$PARSE_LOG" "too many fields"
+expect_match "v: two scopes" "$PARSE_LOG" "at most one scope"
+expect_shape_error "v: two scopes" "$PARSE_LOG" "$VALID_HOST/npm/releases/ $VALID_ARN @a @b"
+
+# ---------------------------------------------------------------
+# (w) A second endpoint as the third field -> the third field may only
+#     be an npm scope, and the error does not call it a second endpoint
+# ---------------------------------------------------------------
+run_parse "$VALID_HOST/npm/releases/ $VALID_ARN $VALID_HOST/npm/candidates/"
+expect_status "w: endpoint as third field" 1 "$PARSE_STATUS"
+expect_match "w: endpoint as third field" "$PARSE_LOG" \
+  "'$VALID_HOST/npm/candidates/' is not an npm scope"
+expect_match "w: endpoint as third field" "$PARSE_LOG" '^@[a-z0-9][a-z0-9._-]*$'
+expect_shape_error "w: endpoint as third field" "$PARSE_LOG" \
+  "$VALID_HOST/npm/releases/ $VALID_ARN $VALID_HOST/npm/candidates/"
+
+# ---------------------------------------------------------------
+# (r) A third field that is a valid npm scope
+# ---------------------------------------------------------------
+run_parse "$VALID_HOST/npm/releases/ $VALID_ARN @my-org.x_1"
+expect_status "r: scoped entry" 0 "$PARSE_STATUS"
+assert_parsed "r: scoped entry" enabled true
+assert_parsed "r: scoped entry" registry "https://$VALID_HOST/npm/releases/"
+assert_parsed "r: scoped entry" role_arn "$VALID_ARN"
+assert_parsed "r: scoped entry" scope "@my-org.x_1"
+
+# ---------------------------------------------------------------
+# (s) A third field that is not a valid npm scope
+# ---------------------------------------------------------------
+for bad_scope in myorg @MyOrg @ @-org "@my/org"; do
+  run_parse "$VALID_HOST/npm/releases/ $VALID_ARN $bad_scope"
+  expect_status "s: bad scope '$bad_scope'" 1 "$PARSE_STATUS"
+  expect_match "s: bad scope '$bad_scope'" "$PARSE_LOG" "'$bad_scope' is not an npm scope"
+  expect_match "s: bad scope '$bad_scope'" "$PARSE_LOG" '^@[a-z0-9][a-z0-9._-]*$'
+  expect_shape_error "s: bad scope '$bad_scope'" "$PARSE_LOG" \
+    "$VALID_HOST/npm/releases/ $VALID_ARN $bad_scope"
+done
 
 # ---------------------------------------------------------------
 # (i) Non-CodeArtifact host
@@ -288,6 +384,7 @@ expect_match "h: two pairs on one line" "$PARSE_LOG" "exactly one endpoint per r
 run_parse "registry.npmjs.org/npm/releases/ $VALID_ARN"
 expect_status "i: non-codeartifact host" 1 "$PARSE_STATUS"
 expect_match "i: non-codeartifact host" "$PARSE_LOG" "is not of the form"
+expect_shape_error "i: non-codeartifact host" "$PARSE_LOG" "registry.npmjs.org/npm/releases/ $VALID_ARN"
 
 # ---------------------------------------------------------------
 # (j) Endpoint with no path
@@ -295,6 +392,7 @@ expect_match "i: non-codeartifact host" "$PARSE_LOG" "is not of the form"
 run_parse "$VALID_HOST $VALID_ARN"
 expect_status "j: no path" 1 "$PARSE_STATUS"
 expect_match "j: no path" "$PARSE_LOG" "has no path"
+expect_shape_error "j: no path" "$PARSE_LOG" "$VALID_HOST $VALID_ARN"
 
 # ---------------------------------------------------------------
 # (k) Malformed role ARN
@@ -302,11 +400,13 @@ expect_match "j: no path" "$PARSE_LOG" "has no path"
 run_parse "$VALID_HOST/npm/releases/ not-an-arn"
 expect_status "k: bad role arn" 1 "$PARSE_STATUS"
 expect_match "k: bad role arn" "$PARSE_LOG" "is not an IAM role ARN"
+expect_shape_error "k: bad role arn" "$PARSE_LOG" "$VALID_HOST/npm/releases/ not-an-arn"
 
 # ---------------------------------------------------------------
 # (l) A glob metacharacter is word-split, never pathname-expanded, so
-#     the reported field count describes the operator's value and not
-#     the contents of whatever directory the step happened to run in.
+#     the fields checked and the value the error quotes are the
+#     operator's and not the contents of whatever directory the step
+#     happened to run in.
 # ---------------------------------------------------------------
 GLOB_DIR="$TMP/glob-dir"
 mkdir -p "$GLOB_DIR"
@@ -318,7 +418,8 @@ touch "$GLOB_DIR/one" "$GLOB_DIR/two" "$GLOB_DIR/three"
 GLOB_STATUS=$?
 GLOB_LOG="$(cat "$TMP/glob.log")"
 expect_status "l: glob value" 1 "$GLOB_STATUS"
-expect_match "l: glob value" "$GLOB_LOG" "has 1 field(s)"
+expect_match "l: glob value" "$GLOB_LOG" "too few fields"
+expect_shape_error "l: glob value" "$GLOB_LOG" "*"
 
 # ---------------------------------------------------------------
 # (m) configure: happy path -- job-scoped file, exported env, and an
@@ -353,6 +454,15 @@ else
   ok "m: happy path: token request passes no --repository"
 fi
 expect_clean_tree "m: happy path" "$REPO_M"
+# Without a scope, the file and the exported environment are exactly the
+# unscoped shape: the default registry, its auth line, and yarn Berry.
+expect_exact "m: unscoped .npmrc content" "$(cat "$RT_M/.npmrc")" \
+  "registry=https://$VALID_HOST/npm/releases/
+//$VALID_HOST/npm/releases/:_authToken=$STUB_TOKEN"
+expect_exact "m: unscoped GITHUB_ENV lines" "$(cat "$CONF_ENV_FILE")" \
+  "NPM_CONFIG_USERCONFIG=$RT_M/.npmrc
+YARN_NPM_REGISTRY_SERVER=https://$VALID_HOST/npm/releases/
+YARN_NPM_AUTH_TOKEN=$STUB_TOKEN"
 
 # ---------------------------------------------------------------
 # (n) configure from a NESTED manifest directory -- the shape
@@ -458,6 +568,60 @@ if [ "$q_env_lines" = "1" ]; then
 else
   bad "q: second run" "expected 1 NPM_CONFIG_USERCONFIG line, got $q_env_lines"
 fi
+
+# ---------------------------------------------------------------
+# (t) configure with a scope: only that scope is routed, no default
+#     registry, no yarn Berry
+# ---------------------------------------------------------------
+REPO_T="$TMP/repo-t"
+RT_T="$(new_runner_temp t)"
+git_init_repo "$REPO_T" "node_modules/"
+run_configure "$REPO_T" "$RT_T" "" "@myorg"
+expect_status "t: scoped" 0 "$CONF_STATUS"
+expect_exact "t: scoped .npmrc content" "$(cat "$RT_T/.npmrc")" \
+  "@myorg:registry=https://$VALID_HOST/npm/releases/
+//$VALID_HOST/npm/releases/:_authToken=$STUB_TOKEN"
+if grep -q '^registry=' "$RT_T/.npmrc"; then
+  bad "t: scoped" "a bare registry= line was written"
+else
+  ok "t: scoped: no bare registry= line"
+fi
+expect_exact "t: scoped GITHUB_ENV lines" "$(cat "$CONF_ENV_FILE")" \
+  "NPM_CONFIG_USERCONFIG=$RT_T/.npmrc"
+if grep -q '^YARN_NPM_' "$CONF_ENV_FILE"; then
+  bad "t: scoped" "a YARN_NPM_* variable was exported"
+else
+  ok "t: scoped: no YARN_NPM_* variable exported"
+fi
+expect_match "t: scoped" "$CONF_LOG" "::warning title=codeartifact-auth::Did not configure yarn Berry"
+expect_match "t: scoped" "$CONF_LOG" "npmScopes setting, an object that YARN_* environment variables cannot express"
+expect_clean_tree "t: scoped" "$REPO_T"
+
+# ---------------------------------------------------------------
+# (u) configure with a scope, twice, over an existing file: the same
+#     scope's registry line and the endpoint's auth namespace are
+#     replaced; a bare registry= line and another scope's line survive.
+# ---------------------------------------------------------------
+REPO_U="$TMP/repo-u"
+RT_U="$(new_runner_temp u)"
+git_init_repo "$REPO_U" "node_modules/"
+cat > "$RT_U/.npmrc" <<EOF
+registry=https://registry.npmjs.org/
+@other:registry=https://npm.pkg.github.com/
+//npm.pkg.github.com/:_authToken=gh-packages-token
+@myorg:registry=https://stale.example.com/
+//$VALID_HOST/npm/releases/:_authToken=stale-token
+//$VALID_HOST/npm/releases/:always-auth=true
+EOF
+run_configure "$REPO_U" "$RT_U" "" "@myorg"
+run_configure "$REPO_U" "$RT_U" "" "@myorg"
+expect_status "u: scoped second run" 0 "$CONF_STATUS"
+expect_exact "u: scoped second run .npmrc content" "$(cat "$RT_U/.npmrc")" \
+  "registry=https://registry.npmjs.org/
+@other:registry=https://npm.pkg.github.com/
+//npm.pkg.github.com/:_authToken=gh-packages-token
+@myorg:registry=https://$VALID_HOST/npm/releases/
+//$VALID_HOST/npm/releases/:_authToken=$STUB_TOKEN"
 
 # ---------------------------------------------------------------
 # Summary

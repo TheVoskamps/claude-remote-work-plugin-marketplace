@@ -59,6 +59,11 @@ on:
     # green with no event firing at all. A tick re-enumerates fresh
     # state and picks up whatever those runs skipped.
     #
+    # The entries below are the DEFAULT schedule. An org's
+    # `auto-rebase-schedule` key in its gh-repo-config.json replaces them,
+    # one `- cron:` entry per item of that key, in order; the rest of this
+    # comment describes the default.
+    #
     # Why the entries differ: a tick does seconds of work and is billed
     # a whole minute -- `*/20 * * * *` is 2,160 ticks per repo per
     # month, 406 billable minutes in a measured 3.7-day window for 103
@@ -110,9 +115,10 @@ on:
 #     `gh workflow run auto-rebase-prs.yml`). Recovery path for the
 #     lazy-mergeStateStatus race. Sweeps all eligible PRs.
 #   - schedule -- periodic sweep that picks up whatever the event-driven
-#     triggers missed; every tick runs every pass. Ticks hourly through
-#     Pacific weekday business hours and once a day on the weekend, to
-#     save runs (see the `on: schedule:` block). Sweeps all eligible PRs.
+#     triggers missed; every tick runs every pass. The default schedule
+#     ticks hourly through Pacific weekday business hours and once a day
+#     on the weekend, to save runs (see the `on: schedule:` block).
+#     Sweeps all eligible PRs.
 #   - issue_comment (created) -- a collaborator comments `/rebase` on a
 #     PR to rebase just that PR (the generic equivalent of
 #     `@dependabot rebase`). Gated to PR comments from users with write
@@ -298,7 +304,7 @@ jobs:
     steps:
       - name: Mint App installation token
         id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           client-id: ${{ secrets.AUTOMERGE_APP_CLIENT_ID }}
           private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
@@ -359,7 +365,7 @@ jobs:
       # `Set up Node`, so the regen replays the lockfile the same way the
       # gate will after the force-push.
       - name: Set up Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           # setup-node otherwise restores an npm cache whenever package.json

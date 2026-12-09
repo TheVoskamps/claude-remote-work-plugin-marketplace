@@ -106,7 +106,8 @@
 # therefore calls the fanned-out `./.github/actions/codeartifact-auth`
 # composite action AFTER checkout and BEFORE the install loop (that
 # ordering is required: the loop's npm/pnpm/yarn installs read the
-# credential the action writes); it no-ops on a repo where the
+# credential the action writes, yarn Berry's only when
+# `CODEARTIFACT_ROLE` names no scope); it no-ops on a repo where the
 # `CODEARTIFACT_ROLE` variable is unset. The step is skipped entirely on
 # a repo with no Node PM present: without that guard a pip-only repo
 # would still perform a real `AssumeRoleWithWebIdentity` and a real
@@ -239,7 +240,7 @@ jobs:
 
       - name: Set up Node
         if: ${{ steps.detect.outputs.node == 'true' }}
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           # setup-node otherwise restores an npm cache whenever package.json
@@ -249,18 +250,18 @@ jobs:
 
       - name: Set up Python
         if: ${{ steps.detect.outputs.pip == 'true' }}
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.11"
 
       # Skipped when no Node package manager is present, mirroring
       # `Set up Node` above and preserving the per-leg
       # `if: matrix.pm != 'pip'` guard the matrix shape carried: the
-      # action configures npm, pnpm, and yarn Berry, none of which pip
-      # reads, and an unguarded run would perform a real
-      # `AssumeRoleWithWebIdentity` on a repo with no role for it. Must
-      # run BEFORE the install loop below, which is what consumes the
-      # credential it writes.
+      # action configures npm, pnpm, and, when `CODEARTIFACT_ROLE` names
+      # no scope, yarn Berry, none of which pip reads, and an unguarded
+      # run would perform a real `AssumeRoleWithWebIdentity` on a repo
+      # with no role for it. Must run BEFORE the install loop below,
+      # which is what consumes the credential it writes.
       - name: Authenticate against CodeArtifact
         if: ${{ steps.detect.outputs.node == 'true' }}
         uses: ./.github/actions/codeartifact-auth
