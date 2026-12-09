@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 
 // Any failure nothing else reports, the entry file's own and its modules' loading included, ends as one prefixed
 // stderr line and status 1. A failure the hub already reported has set process.exitCode, and gets no second line.
+// It repeats errors.mjs's failureLine rather than loading it, so a module that fails to load is reported too.
 function fail(error) {
   if (process.exitCode) return;
   process.exitCode = 1;

@@ -394,6 +394,7 @@ describe('the hub', () => {
     return join(hubDirectory, 'fablegate.sock');
   }
 
+  // Starts the workspace's hub from the plugin copy at `root`, registered for the sandbox's teardown to kill.
   function startHub(root) {
     const run = start(join(root, 'src', 'hub.mjs'), ['fablegate'], { env: sandbox.env, cwd: sandbox.root });
     sandbox.hubPids.add(run.child.pid);
