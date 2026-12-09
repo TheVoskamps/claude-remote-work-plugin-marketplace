@@ -48,6 +48,7 @@ function removeIfPresent(path) {
   }
 }
 
+// Whether a process with `pid` is running. One this user may not signal answers EPERM, and that counts as running.
 function processAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -80,7 +81,8 @@ function lockHolder(lockPath) {
  * Runs `action` while holding `<path>.lock`, so no two hubs interleave their check of the socket path with their
  * removal and linking of it. The lock is a file naming the holder's PID, created whole by linking it into place,
  * which fails while another hub holds it. A lock whose PID is not running, or older than any claim takes, is left
- * by a hub that died holding it and is removed.
+ * by a hub that died holding it and is removed. `mine` is the path this hub writes its own lock file at before
+ * linking it; that file is removed on every exit. Resolves to what `action` resolves to.
  */
 async function withClaimLock(path, mine, action) {
   const lockPath = `${path}.lock`;
@@ -233,7 +235,7 @@ class SocketMode {
  *
  * A newer hub takes over from it with `handover`, answered `accepted` or `refused`, and then `claimed` once the
  * newer hub holds the socket path. This hub then sends `state`, forwards each later human reply as `event`, closes
- * its clients and its Socket Mode connection, and exits.
+ * its clients and its Socket Mode connection, sends `done`, and exits.
  */
 class Hub {
   constructor({ path, tokens, idleMinutes }) {
@@ -271,9 +273,10 @@ class Hub {
   }
 
   // Puts this hub on the socket path: exits when a hub of this version or newer answers there, takes over from an
-  // older one, and otherwise links its socket to the path, after removing a socket file nobody answers on. A peer
-  // that accepts the connection is live however long it takes to answer; only a connection that fails makes the
-  // socket file one nobody answers on, and that is checked again under the claim lock before the file is replaced.
+  // older one, fails when something other than a hub answers there, and otherwise links its socket to the path,
+  // after removing a socket file nobody answers on. A peer that accepts the connection is live however long it takes
+  // to answer; only a connection that fails makes the socket file one nobody answers on, and that is checked again
+  // under the claim lock before the file is replaced.
   async claim(temporary) {
     for (;;) {
       const peer = await tryConnect(this.path);
