@@ -5,6 +5,8 @@ import { after, before, describe, test } from 'node:test';
 import { copyPlugin, createSandbox, destroySandbox, PLUGIN_ROOT, runScript, start } from './helpers/sandbox.mjs';
 
 const SCRIPTS = ['slack-remote-control-app-link', 'slack-remote-control-tokens', 'slack-remote-control-test'];
+// The module each entry file loads once the runtime checks pass: the three scripts', then the hub's.
+const PROGRAMS = ['src/cli/app-link.mjs', 'src/cli/tokens.mjs', 'src/cli/test.mjs', 'src/hub-server.mjs'];
 
 function runEach(root, env) {
   return Promise.all([
@@ -44,6 +46,43 @@ describe('runtime checks', () => {
       );
     }
   });
+
+  test('an entry file that cannot read package.json reports it as one line and exits 1', async () => {
+    const root = copyPlugin(sandbox, 'no-manifest', { only: ['bin', 'src'] });
+    for (const result of await runEach(root, sandbox.env)) {
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /^slack-remote-control: ENOENT[^\n]*package\.json'\n$/);
+    }
+  });
+
+  for (const [label, program, expected] of [
+    ['a module that fails to load', 'export function run( {\n', /^slack-remote-control: [^\n]+\n$/],
+    [
+      'an uncaught exception',
+      "export function run() { setTimeout(() => { throw new Error('first line\\n  second line'); }); }\n",
+      /^slack-remote-control: first line second line\n$/,
+    ],
+    [
+      'an unhandled rejection',
+      "export function run() { Promise.reject(new Error('rejected')); setTimeout(() => {}, 5000); }\n",
+      /^slack-remote-control: rejected\n$/,
+    ],
+    [
+      'an error event nothing listens for',
+      "import { EventEmitter } from 'node:events';\n" +
+        "export function run() { setTimeout(() => new EventEmitter().emit('error', new Error('emitted'))); }\n",
+      /^slack-remote-control: emitted\n$/,
+    ],
+  ]) {
+    test(`${label} in any script or the hub is reported as one line and exits 1`, async () => {
+      const root = copyPlugin(sandbox, label.replace(/\s/g, '-'));
+      for (const path of PROGRAMS) writeFileSync(join(root, path), program);
+      for (const result of await runEach(root, sandbox.env)) {
+        assert.equal(result.status, 1);
+        assert.match(result.stderr, expected);
+      }
+    });
+  }
 
   for (const [label, script, reason] of [
     ['missing', null, 'yq was not found'],

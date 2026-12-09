@@ -7,6 +7,17 @@
 // bin/package.json makes this file CommonJS, since a Node before 20.10 refuses an extensionless ES module.
 'use strict';
 
+// Any failure nothing else reports, the entry file's own and its modules' loading included, ends as one prefixed
+// stderr line and status 1. A failure the program already reported has set process.exitCode, and gets no second line.
+function fail(error) {
+  if (process.exitCode) return;
+  process.exitCode = 1;
+  const message = (error instanceof Error && error.message) || String(error);
+  process.stderr.write(`slack-remote-control: ${message.split(/\s*\n\s*/).join(' ')}\n`, () => process.exit(1));
+}
+process.on('uncaughtException', fail);
+process.on('unhandledRejection', fail);
+
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 
@@ -24,5 +35,5 @@ if (behind < 0) {
   );
   process.exitCode = 1;
 } else {
-  import('../src/cli/tokens.mjs').then((cli) => cli.run(process.argv.slice(2)));
+  import('../src/cli/tokens.mjs').then((cli) => cli.run(process.argv.slice(2))).catch(fail);
 }

@@ -1,4 +1,4 @@
-import { PREFIX } from './errors.mjs';
+import { failureLine } from './errors.mjs';
 import { checkYq } from './yq.mjs';
 
 /** Writes one line to stdout. */
@@ -15,15 +15,18 @@ async function exit(status) {
 
 /**
  * Runs a program's `main` after the yq check and exits: with 0 when `main` resolves, and otherwise with the error's
- * `status` (1 when it has none) after writing its message to stderr as one line.
+ * `status` (1 when it has none) after writing its `failureLine` to stderr.
  */
 export async function runMain(main) {
   try {
     checkYq();
     await main();
   } catch (error) {
-    process.stderr.write(`${PREFIX} ${error.message}\n`);
-    await exit(error.status ?? 1);
+    const status = error?.status ?? 1;
+    // Set before the line is written, so the entry file's handler for an error nothing catches writes no second one.
+    process.exitCode = status;
+    process.stderr.write(failureLine(error));
+    await exit(status);
   }
   await exit(0);
 }
