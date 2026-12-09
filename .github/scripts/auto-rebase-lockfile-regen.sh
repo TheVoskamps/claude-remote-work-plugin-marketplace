@@ -84,6 +84,11 @@
 
 set -uo pipefail
 
+# The matchers below feed `grep -q` through a process substitution, never
+# a pipe: `grep -q` exits on its first match, a `printf` still writing
+# into the pipe then dies of SIGPIPE, and pipefail turns a match into a
+# failure (exit 141).
+
 # Discover tracked lockfiles matching $1, excluding generated/vendored
 # trees with the same exclusions as dependency-install-gate.sh, so the
 # regen touches no lockfile the gate does not replay. `git ls-files`
@@ -108,15 +113,16 @@ discover() {
 # do NOT match and are left for a human.
 is_npm_desync() {
   local out="$1"
-  printf '%s' "$out" | grep -qE \
-    'can only install packages when your package\.json and package-lock\.json|Missing: .* from lock file|Invalid: lock file'
+  grep -qE \
+    'can only install packages when your package\.json and package-lock\.json|Missing: .* from lock file|Invalid: lock file' \
+    < <(printf '%s' "$out")
 }
 
 # Does a pnpm frozen-lockfile replay carry the out-of-sync signature?
 # Matched on the error code alone, never the message text after it.
 is_pnpm_desync() {
   local out="$1"
-  printf '%s' "$out" | grep -q 'ERR_PNPM_OUTDATED_LOCKFILE'
+  grep -q 'ERR_PNPM_OUTDATED_LOCKFILE' < <(printf '%s' "$out")
 }
 
 MODE_NPM_CI=(npm ci --ignore-scripts)
@@ -175,7 +181,7 @@ fi
 # is_mixed_dir <dir>: succeed when <dir> tracks both lockfiles. The loop
 # above has already recorded both as unfixable, so check_lockfile skips it.
 is_mixed_dir() {
-  printf '%s' "$MIXED_DIRS" | grep -qxF -- "$1"
+  grep -qxF -- "$1" < <(printf '%s' "$MIXED_DIRS")
 }
 
 # check_lockfile <pm> <lockfile>: replay, and on a desync regenerate and
