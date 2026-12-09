@@ -98,12 +98,15 @@ export class HubClient extends EventEmitter {
     }
   }
 
-  // Resolves to the hub's hello answer, or to null when the socket closes first.
+  // Resolves to the hub's hello answer, or to null when the socket closes first; any other error rejects.
   #greet(socket) {
     this.#socket = socket;
     this.#send = attachLines(socket, (message) => this.#receive(message));
     socket.on('close', () => this.#lost(socket));
-    return this.request({ op: 'hello', role: 'client', version: this.#version }).catch(() => null);
+    return this.request({ op: 'hello', role: 'client', version: this.#version }).catch((error) => {
+      if (error instanceof Failure) return null;
+      throw error;
+    });
   }
 
   #receive(message) {

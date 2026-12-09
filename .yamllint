@@ -1,6 +1,11 @@
 ---
 extends: default
 
+# pnpm writes the lockfile, and its integrity-hash lines run past any line
+# limit; it stays exactly as `pnpm install` writes it.
+ignore: |
+  pnpm-lock.yaml
+
 rules:
   # oxfmt formats YAML with one space before an inline comment.
   comments:
