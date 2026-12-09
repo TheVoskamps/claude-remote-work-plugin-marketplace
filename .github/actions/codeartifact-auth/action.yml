@@ -67,18 +67,20 @@
 # `sub` condition, never with a wildcard).
 name: codeartifact-auth
 description: >-
-  Authenticate npm, pnpm, and yarn Berry against an AWS CodeArtifact
-  repository using GitHub OIDC. No-ops when the repo does not use
-  CodeArtifact.
+  Authenticate npm and pnpm, and yarn Berry when no npm scope is given,
+  against an AWS CodeArtifact repository using GitHub OIDC. No-ops when
+  the repo does not use CodeArtifact.
 
 inputs:
   role:
     description: >-
-      One line of "<endpoint> <role-arn>" -- pass the CODEARTIFACT_ROLE
-      Actions variable.
+      One line of "<endpoint> <role-arn> [@<scope>]" -- pass the
+      CODEARTIFACT_ROLE Actions variable.
       The endpoint encodes the domain, the domain-owner account, and the
-      region, so none of the three is configured separately. Empty means
-      the action no-ops. More than one endpoint is an error.
+      region, so none of the three is configured separately. With a
+      scope, only that npm scope is routed to the endpoint; without one,
+      the endpoint is the default registry. Empty means the action
+      no-ops. More than one endpoint is an error.
     required: false
     default: ""
 
@@ -90,9 +92,14 @@ outputs:
     value: ${{ steps.parse.outputs.enabled }}
   registry:
     description: >-
-      The CodeArtifact registry URL that npm/pnpm/yarn were pointed at,
-      or empty when the action no-opped.
+      The CodeArtifact registry URL that npm and pnpm, and yarn Berry
+      when unscoped, were pointed at, or empty when the action no-opped.
     value: ${{ steps.parse.outputs.registry }}
+  scope:
+    description: >-
+      The npm scope routed to CodeArtifact, or empty when the value has
+      no scope or the action no-opped.
+    value: ${{ steps.parse.outputs.scope }}
 
 runs:
   using: composite
@@ -123,8 +130,8 @@ runs:
     # working directory the install later runs from, and nothing lands in
     # the working tree: npm and pnpm via $RUNNER_TEMP/.npmrc exported as
     # NPM_CONFIG_USERCONFIG, yarn Berry via YARN_NPM_* -- both through
-    # $GITHUB_ENV.
-    - name: Mint the token and configure npm, pnpm, and yarn
+    # $GITHUB_ENV. With a scope, yarn Berry is left unconfigured.
+    - name: Mint the token and configure the package managers
       if: ${{ steps.parse.outputs.enabled == 'true' }}
       shell: bash
       env:
@@ -134,4 +141,5 @@ runs:
         CA_DOMAIN: ${{ steps.parse.outputs.domain }}
         CA_DOMAIN_OWNER: ${{ steps.parse.outputs.domain_owner }}
         CA_REGION: ${{ steps.parse.outputs.region }}
+        CA_SCOPE: ${{ steps.parse.outputs.scope }}
       run: bash "$GITHUB_ACTION_PATH/../../scripts/codeartifact-auth.sh" configure

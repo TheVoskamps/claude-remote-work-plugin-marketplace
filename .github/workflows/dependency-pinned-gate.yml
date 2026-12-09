@@ -161,7 +161,7 @@ jobs:
       # the runner image); the detect call below deliberately runs after
       # it for the same reason.
       - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.11"
 
@@ -216,12 +216,12 @@ jobs:
             else
               rc=1
               echo "| \`${ecosystem}\` | **FAIL** |" >> "${GITHUB_STEP_SUMMARY}"
-              echo "::error title=pinned-gate (${ecosystem})::Declared dependencies in the ${ecosystem} ecosystem are not all pinned to exact versions. See the \"pinned-gate: ${ecosystem}\" section of this job's log for the offending declarations."
+              echo "::error title=pinned-gate (${ecosystem})::The pin check failed for the ${ecosystem} ecosystem. See the \"pinned-gate: ${ecosystem}\" section of this job's log for what failed."
             fi
           done
 
           if [ "${rc}" -ne 0 ]; then
-            echo "pinned-gate: FAIL — at least one present ecosystem has non-exact declarations." >&2
+            echo "pinned-gate: FAIL — at least one present ecosystem failed the pin check." >&2
           else
             echo "pinned-gate: PASS — every present ecosystem is exact-pinned."
           fi
