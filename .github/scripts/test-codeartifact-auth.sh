@@ -285,7 +285,7 @@ assert_parsed "c: one entry" domain_owner "111122223333"
 assert_parsed "c: one entry" region "us-west-2"
 assert_parsed "c: one entry" role_arn "$VALID_ARN"
 assert_parsed "c: one entry" scope ""
-if printf '%s\n' "$PARSE_OUT" | grep -qx 'scope='; then
+if grep -qx 'scope=' <<< "$PARSE_OUT"; then
   ok "c: one entry: emits an empty scope output"
 else
   bad "c: one entry" "expected a 'scope=' output line, got: $PARSE_OUT"

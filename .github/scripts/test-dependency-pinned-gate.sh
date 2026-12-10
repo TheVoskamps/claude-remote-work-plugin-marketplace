@@ -98,7 +98,7 @@ expect_line() {
   local name="$1" repo="$2" mode="$3" line="$4"
   local out
   out=$(cd "$repo" && bash "$GATE" "$mode" 2>&1)
-  if printf '%s\n' "$out" | grep -Fxq -- "$line"; then
+  if grep -Fxq -- "$line" <<< "$out"; then
     pass=$((pass + 1))
     echo "PASS [$name]"
   else
@@ -1170,7 +1170,7 @@ expect_line "message: malformed manifest" "$R" npm \
   "::error file=package.json::Pin check failed for package.json: pin check failed"
 group_out=$(cd "$R" && bash "$GATE" npm 2>&1 \
   | awk '/^::group::npm pin check: package\.json$/ { g = 1; next } /^::endgroup::$/ { g = 0 } g')
-if printf '%s\n' "$group_out" | grep -q 'JSONDecodeError'; then
+if grep -q 'JSONDecodeError' <<< "$group_out"; then
   pass=$((pass + 1))
   echo "PASS [message: malformed manifest's error stays in its log group]"
 else
