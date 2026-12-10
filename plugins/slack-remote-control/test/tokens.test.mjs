@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { get as httpGet } from 'node:http';
 import { join } from 'node:path';
 import { after, before, beforeEach, describe, test } from 'node:test';
@@ -10,6 +10,7 @@ import {
   createSandbox,
   destroySandbox,
   PLUGIN_ROOT,
+  readWithStat,
   runScript,
   start,
   tokensText,
@@ -112,8 +113,9 @@ describe('slack-remote-control-tokens', () => {
     assert.equal(result.status, 0);
     assert.match(result.stdout, /^form http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{32}\n/);
     assert.equal(result.stdout.replace(/^form .*\n/, ''), IDENTITY);
-    assert.equal(statSync(tokensPath).mode & 0o777, 0o600);
-    assert.equal(readFileSync(tokensPath, 'utf8'), tokensText());
+    const stored = readWithStat(tokensPath);
+    assert.equal(stored.mode, 0o600);
+    assert.equal(stored.text, tokensText());
     assert.deepEqual(
       mock.requests.map(({ method }) => method).sort(),
       ['apps.connections.open', 'auth.test'],
@@ -126,8 +128,9 @@ describe('slack-remote-control-tokens', () => {
     const { run, url } = await startForm();
     await save(url, BOT_TOKEN, APP_TOKEN);
     assert.equal((await run.done).status, 0);
-    assert.equal(readFileSync(tokensPath, 'utf8'), tokensText());
-    assert.equal(statSync(tokensPath).mode & 0o777, 0o600);
+    const stored = readWithStat(tokensPath);
+    assert.equal(stored.text, tokensText());
+    assert.equal(stored.mode, 0o600);
   });
 
   test('exits 3 when an hour passes without a successful Save', async () => {

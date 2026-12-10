@@ -1,6 +1,17 @@
 // Isolated config and state directories, and process helpers, for the plugin's tests.
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  cpSync,
+  fstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -52,6 +63,17 @@ export function writeTokensFile(sandbox, workspace, text, mode = 0o600) {
 /** The tokens file text for the test tokens. */
 export function tokensText(botToken = BOT_TOKEN, appToken = APP_TOKEN) {
   return `schema-version: 1\nbot-token: ${botToken}\napp-token: ${appToken}\n`;
+}
+
+/** Reads a file's text, permission bits and modification time through one descriptor, so all three are of one file. */
+export function readWithStat(path) {
+  const file = openSync(path, 'r');
+  try {
+    const { mode, mtimeMs } = fstatSync(file);
+    return { text: readFileSync(file, 'utf8'), mode: mode & 0o777, mtime: mtimeMs };
+  } finally {
+    closeSync(file);
+  }
 }
 
 /** Starts a program with Node and collects its output; `line` resolves when a stdout line matches a pattern. */

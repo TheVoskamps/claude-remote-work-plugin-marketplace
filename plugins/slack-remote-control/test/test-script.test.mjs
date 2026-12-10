@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, afterEach, before, beforeEach, describe, test } from 'node:test';
 import { parseRemote } from '../src/lib/remote.mjs';
@@ -11,6 +11,7 @@ import {
   destroySandbox,
   gitRepository,
   PLUGIN_ROOT,
+  readWithStat,
   runScript,
   start,
   tokensText,
@@ -81,7 +82,7 @@ describe('slack-remote-control-test', () => {
 
   test('posts to the routed channel ID, ignores events that are not a human reply, and confirms the reply', async () => {
     const configPath = join(sandbox.configDir, 'config.yml');
-    const configBefore = { text: readFileSync(configPath, 'utf8'), mtime: statSync(configPath).mtimeMs };
+    const configBefore = readWithStat(configPath);
     const run = startTest('git@github.com:fablegate/fablegate-infra-repo.git');
     const [, channel, ts] = await run.line(/^posted (\S+) (\S+)$/);
     assert.equal(channel, 'C0ZZZZZZZ');
@@ -110,10 +111,7 @@ describe('slack-remote-control-test', () => {
     assert.equal(result.stdout, `posted C0ZZZZZZZ ${ts}\nreply-from U0HUMAN01\n`);
     assert.deepEqual(mock.posts[1], { channel, text: CONFIRMATION, thread_ts: ts, ts: mock.posts[1].ts });
     assert.equal(mock.calls('conversations.list').length, 0);
-    assert.deepEqual(
-      { text: readFileSync(configPath, 'utf8'), mtime: statSync(configPath).mtimeMs },
-      configBefore,
-    );
+    assert.deepEqual(readWithStat(configPath), configBefore);
     const hubLog = readFileSync(join(sandbox.stateDir, 'hub', 'fablegate.log'), 'utf8');
     for (const text of [result.stdout, result.stderr, hubLog]) {
       assert.ok(!text.includes(BOT_TOKEN) && !text.includes(APP_TOKEN), 'a token was printed');
