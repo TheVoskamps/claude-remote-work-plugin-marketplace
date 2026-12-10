@@ -43,8 +43,8 @@ function hubFailure(started, workspace) {
 /**
  * A connection to a workspace's hub. `open` reaches the running hub, starting one when none answers and replacing
  * one older than this plugin. When the connection closes the client connects again the same way and subscribes
- * again to its threads; a failure to do so is emitted as `error`. Each human reply in a subscribed thread is
- * emitted as `reply`: `{ channel, thread_ts, ts, user, text }`.
+ * again to its threads; a failure to do so is emitted as `error`, unless `close` was called first. Each human reply
+ * in a subscribed thread is emitted as `reply`: `{ channel, thread_ts, ts, user, text }`.
  */
 export class HubClient extends EventEmitter {
   #workspace;
@@ -82,9 +82,14 @@ export class HubClient extends EventEmitter {
     let started = null;
     let replacing = false;
     for (;;) {
+      if (this.#closed) throw new Failure('the client is closed');
       const socket = await tryConnect(this.#path);
       if (socket) {
-        const hub = await this.#greet(socket);
+        // A connection destroyed while its answer was read, such as by a line that is not JSON after it, has its
+        // `close` still to come. It counts as one that closed without answering, so it is never adopted and nothing
+        // is sent on it.
+        const answer = await this.#greet(socket);
+        const hub = socket.destroyed ? null : answer;
         if (hub && compareVersions(this.#version, hub.version) <= 0) {
           this.#adopted = socket;
           this.hub = { version: hub.version, pid: hub.pid };
@@ -141,15 +146,23 @@ export class HubClient extends EventEmitter {
     this.#connect()
       .then(async () => {
         const adopted = this.#adopted;
+        // A client closed while it connected again keeps no connection.
+        if (this.#closed) {
+          adopted.end();
+          return;
+        }
         try {
           await Promise.all([...this.#threads.values()].map(({ channel, ts }) => this.subscribe(channel, ts)));
         } catch (error) {
-          // A connection that closed during these subscriptions has a reconnect of its own, which subscribes again.
-          if (adopted !== this.#adopted || this.#closed) return;
+          // A connection that closed during these subscriptions, or was destroyed and has its `close` still to come,
+          // has a reconnect of its own, which subscribes again. A refusal on a live connection is rethrown.
+          if (adopted !== this.#adopted || adopted.destroyed || this.#closed) return;
           throw error;
         }
       })
-      .catch((error) => this.emit('error', error));
+      .catch((error) => {
+        if (!this.#closed) this.emit('error', error);
+      });
   }
 
   /**

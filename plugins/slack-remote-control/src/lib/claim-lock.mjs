@@ -83,9 +83,9 @@ function touch(path) {
 /**
  * Runs `action` while holding `<path>.lock`, so no two hubs interleave their check of the socket path with their
  * replacing of it. The lock is a file naming the holder's PID, created whole by linking it into place, which fails
- * while another hub holds it. The holder refreshes its modification time on taking the lock and every second while
- * it holds it, so a lock goes stale only once its holder has stopped. A lock whose PID is not running, or that has
- * not been refreshed for 30 seconds, is removed. `mine` is the path this hub writes its own lock file at before
+ * while another hub holds it. The holder refreshes its modification time right before each attempt to link it and
+ * every second while it holds it, so a lock goes stale only once its holder has stopped. A lock whose PID is not
+ * running, or that has not been refreshed for 30 seconds, is removed. `mine` is the path this hub writes its own lock file at before
  * linking it; that file is removed on every exit. Resolves to what `action` resolves to.
  */
 export async function withClaimLock(path, mine, action) {
@@ -93,6 +93,8 @@ export async function withClaimLock(path, mine, action) {
   writeFileSync(mine, `${process.pid}\n`, { mode: 0o600 });
   try {
     for (;;) {
+      // `mine` may have waited here longer than a lock stays fresh, so it is refreshed before it becomes the lock.
+      touch(mine);
       try {
         linkSync(mine, lockPath);
         break;
@@ -107,7 +109,6 @@ export async function withClaimLock(path, mine, action) {
       await sleep(CLAIM_RETRY_MS);
     }
     // `mine` and the lock are one file, so refreshing `mine` refreshes the lock.
-    touch(mine);
     const refresher = setInterval(() => touch(mine), LOCK_REFRESH_MS);
     try {
       return await action();

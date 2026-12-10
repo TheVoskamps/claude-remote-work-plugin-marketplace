@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, test } from 'node:test';
@@ -42,6 +43,33 @@ describe('the claim lock', () => {
     const age = await withClaimLock(path, join(root, '.mine.lock'), async () => lockAge());
     await released;
     assert.ok(age < 500, `the lock was ${age} ms old when taken`);
+  });
+
+  test('a hub that waited longer than a lock stays fresh links a lock that is fresh at that moment', async () => {
+    const mine = join(root, '.mine.lock');
+    placeLock(process.pid);
+    // The lock's age the moment each link puts it in place, before anything after the link can refresh it.
+    const agesAtLink = [];
+    const { linkSync } = fs;
+    fs.linkSync = (from, to) => {
+      linkSync(from, to);
+      if (to === lockPath) agesAtLink.push(lockAge());
+    };
+    syncBuiltinESMExports();
+    try {
+      // The waiting hub's own file ages past 30 seconds, as one that waited that long would, before the lock frees.
+      const released = sleep(500)
+        .then(() => utimesSync(mine, new Date(Date.now() - 31000), new Date(Date.now() - 31000)))
+        .then(() => sleep(500))
+        .then(() => rmSync(lockPath));
+      await withClaimLock(path, mine, async () => {});
+      await released;
+    } finally {
+      fs.linkSync = linkSync;
+      syncBuiltinESMExports();
+    }
+    assert.equal(agesAtLink.length, 1);
+    assert.ok(agesAtLink[0] < 500, `the lock was ${agesAtLink[0]} ms old when linked`);
   });
 
   test('the lock stays fresh for as long as its holder holds it', async () => {

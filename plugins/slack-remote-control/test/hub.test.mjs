@@ -611,4 +611,81 @@ describe('the hub', () => {
     assert.deepEqual(errors, []);
     for (const socket of sockets) socket.destroy();
   });
+
+  test('a client whose reconnect is destroyed before it subscribes again connects again and emits no error', async () => {
+    await setUp();
+    const sockets = new Set();
+    let hellos = 0;
+    let subscribes = 0;
+    const server = createServer((socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      const queue = messageQueue(socket);
+      (async () => {
+        for (let message = await queue.next(); message; message = await queue.next()) {
+          if (message.op === 'hello') {
+            hellos += 1;
+            const answer = JSON.stringify({ id: message.id, ok: true, version: '0.1.0' });
+            // The second hello is the reconnect's. A line that is not JSON, in the same write as its answer, has the
+            // client destroy the connection while handling that write, after adopting it and before its `close` runs.
+            if (hellos === 2) socket.write(`${answer}\nnot json\n`);
+            else socket.write(`${answer}\n`);
+          } else if (message.op === 'subscribe') {
+            subscribes += 1;
+            queue.send({ id: message.id, ok: true, channel: message.channel });
+          }
+        }
+      })();
+    });
+    await new Promise((resolve) => server.listen(socketFile(), resolve));
+    fakes.push({ close: () => server.close() });
+
+    const { HubClient } = await import(pathToFileURL(join(PLUGIN_ROOT, 'src', 'lib', 'hub-client.mjs')));
+    const client = await HubClient.open('fablegate');
+    clients.push(client);
+    const errors = [];
+    client.on('error', (error) => errors.push(error));
+    await client.subscribe(CHANNEL, THREAD);
+    for (const socket of sockets) socket.destroy();
+
+    await waitFor(() => subscribes === 2, 5000, 'a subscribe after the second reconnect');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.deepEqual(errors, []);
+    assert.equal(hellos, 3);
+    for (const socket of sockets) socket.destroy();
+  });
+
+  test('a client closed while it connects again stops connecting and emits no error', async () => {
+    await setUp();
+    const sockets = new Set();
+    const server = createServer((socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      const queue = messageQueue(socket);
+      (async () => {
+        for (let message = await queue.next(); message; message = await queue.next()) {
+          if (message.op === 'hello') queue.send({ id: message.id, ok: true, version: '0.1.0' });
+          else if (message.op === 'subscribe') queue.send({ id: message.id, ok: true, channel: message.channel });
+        }
+      })();
+    });
+    await new Promise((resolve) => server.listen(socketFile(), resolve));
+
+    const { HubClient } = await import(pathToFileURL(join(PLUGIN_ROOT, 'src', 'lib', 'hub-client.mjs')));
+    const client = await HubClient.open('fablegate');
+    clients.push(client);
+    const errors = [];
+    client.on('error', (error) => errors.push(error));
+    await client.subscribe(CHANNEL, THREAD);
+    // The hub the client starts when it connects again fails, which a client still open would emit as `error`.
+    writeTokensFile(sandbox, 'fablegate', tokensText(), 0o644);
+    const stopped = new Promise((resolve) => server.close(resolve));
+    for (const socket of sockets) socket.destroy();
+    await stopped;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    client.close();
+
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    assert.deepEqual(errors, []);
+  });
 });
