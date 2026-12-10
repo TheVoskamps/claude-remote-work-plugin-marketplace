@@ -522,6 +522,9 @@ class Hub {
     }
   }
 
+  // Hands this hub's state to its successor on `connection`, then exits. Nothing is awaited between collecting the state
+  // and stopping Socket Mode: a reply handled in between would be missing from the state, and acknowledged, so Slack
+  // would not redeliver it to the successor.
   async handOff(connection) {
     connection.send({
       op: 'state',
