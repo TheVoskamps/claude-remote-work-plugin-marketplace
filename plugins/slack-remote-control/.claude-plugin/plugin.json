@@ -1,6 +1,6 @@
 {
   "name": "slack-remote-control",
-  "description": "Route a repository or organization to a Slack channel and hold a Claude Code session's conversation there.",
+  "description": "Route a repository or organization to a Slack channel and prove the route with a test message you answer in Slack.",
   "version": "0.1.0",
   "author": {
     "name": "Edwin Voskamp",

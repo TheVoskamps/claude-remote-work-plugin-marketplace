@@ -8,7 +8,7 @@
     {
       "name": "slack-remote-control",
       "source": "./plugins/slack-remote-control",
-      "description": "Route a repository or organization to a Slack channel and hold a Claude Code session's conversation there."
+      "description": "Route a repository or organization to a Slack channel and prove the route with a test message you answer in Slack."
     }
   ]
 }
