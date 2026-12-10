@@ -197,7 +197,6 @@ class Hub {
     // its `done`.
     this.predecessor = false;
     this.handingOver = null;
-    this.successor = null;
     // Gives up this hub's ownership of the socket; null while this hub does not have it.
     this.releaseOwner = null;
     // The stats of this hub's own socket file; its inode number stays its own for as long as this hub listens.
@@ -368,7 +367,6 @@ class Hub {
   async followPredecessor(queue) {
     for (let message = await queue.next(); message; message = await queue.next()) {
       if (message.op === 'state') this.adopt(message);
-      else if (message.op === 'event') this.onEvent(message.event);
     }
     this.predecessor = false;
     this.releaseEarly();
@@ -399,10 +397,6 @@ class Hub {
     // Held back until the previous hub's state arrives, so a reply in a thread only that hub knew of is kept.
     if (this.early) {
       this.early.push(event);
-      return;
-    }
-    if (this.successor) {
-      this.successor({ op: 'event', event });
       return;
     }
     this.deliver(threadKey(event.channel, event.thread_ts), event);
@@ -513,7 +507,7 @@ class Hub {
       if (subscribers?.size === 0) this.subscribers.delete(key);
     }
     // A hub that closes before claiming the path leaves this one serving, idle timer included.
-    if (connection === this.handingOver && !this.successor) {
+    if (connection === this.handingOver && !this.leaving) {
       this.handingOver = null;
       this.scheduleIdleExit();
       this.reclaimOwnership();
@@ -535,7 +529,6 @@ class Hub {
       threads: [...new Set([...this.subscribers.keys(), ...this.orphans.keys()])],
       held: [...this.orphans].filter(([, events]) => events.length > 0),
     });
-    this.successor = connection.send;
     const connectionsClosed = this.closeConnections();
     await this.socketMode.stop();
     connection.send({ op: 'done' });
