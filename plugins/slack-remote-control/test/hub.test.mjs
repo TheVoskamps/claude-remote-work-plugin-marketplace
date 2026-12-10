@@ -833,7 +833,7 @@ describe('the hub', () => {
             hellos += 1;
             const answer = JSON.stringify({ id: message.id, ok: true, version: '0.1.0' });
             // The second hello is the reconnect's. A line that is not JSON, in the same write as its answer, has the
-            // client destroy the connection while handling that write, after adopting it and before its `close` runs.
+            // client destroy the connection while handling that write, before adopting it and before its `close` runs.
             if (hellos === 2) socket.write(`${answer}\nnot json\n`);
             else socket.write(`${answer}\n`);
           } else if (message.op === 'subscribe') {

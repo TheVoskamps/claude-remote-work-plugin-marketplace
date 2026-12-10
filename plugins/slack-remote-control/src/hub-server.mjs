@@ -193,7 +193,8 @@ class Hub {
     this.channels = new Map();
     // Replies that arrive during a takeover before the previous hub's state, which says which threads to keep.
     this.early = null;
-    // True from an accepted handover until the previous hub's connection closes, after its `done`.
+    // True from when this hub takes the ownership the previous hub gave up until that hub's connection closes, after its
+    // `done`.
     this.predecessor = false;
     this.handingOver = null;
     this.successor = null;
@@ -623,7 +624,10 @@ class Hub {
   }
 }
 
-/** Runs the hub for the workspace named in `args` until it hands over, finds a hub already running, or idles out. */
+/**
+ * Runs the hub for the workspace named in `args` until it hands over, finds a hub already running, idles out, or finds
+ * that the socket path no longer holds its socket.
+ */
 export function run(args) {
   return runMain(async () => {
     const [workspace] = args;

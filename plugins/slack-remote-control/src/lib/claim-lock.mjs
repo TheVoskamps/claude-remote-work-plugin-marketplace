@@ -82,8 +82,9 @@ export function claimLockHeld(path) {
 
 /**
  * Tries once to make this process the owner of the socket at `path`. Returns a function that gives the ownership up,
- * or null while another process has it. A hub whose connection queue is full refuses a connection as a socket nobody
- * listens on does, so only this tells the two apart.
+ * or null while another process has it. The caller must keep that function for as long as it needs the ownership, which
+ * is lost once nothing refers to the function. A hub whose connection queue is full refuses a connection as a socket
+ * nobody listens on does, so only this tells the two apart.
  */
 export function tryOwnSocket(path) {
   return tryLock(`${path}.owner.db`);
