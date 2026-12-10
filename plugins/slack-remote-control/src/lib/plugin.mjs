@@ -25,7 +25,7 @@ export function compareVersions(a, b) {
 
 /**
  * Returns a duration in milliseconds multiplied by `SLACK_REMOTE_CONTROL_TIME_SCALE` when that is a positive number,
- * so the tests can run the hour, ten-minute, idle and reconnect waits in a fraction of the time.
+ * so the tests can run the plugin's longer waits in a fraction of the time.
  */
 export function scaled(milliseconds) {
   const scale = Number(process.env.SLACK_REMOTE_CONTROL_TIME_SCALE);

@@ -1,7 +1,10 @@
 /** The start of every line the plugin's programs write to stderr. */
 export const PREFIX = 'slack-remote-control:';
 
-/** The stderr line for a failure: `PREFIX` and the error's message, with its line breaks joined into one line. */
+/**
+ * The stderr line for a failure: `PREFIX` and the message of `error`, an Error or the message itself, with its line
+ * breaks joined into one line.
+ */
 export function failureLine(error) {
   const message = (error instanceof Error && error.message) || String(error);
   return `${PREFIX} ${message.split(/\s*\n\s*/).join(' ')}\n`;

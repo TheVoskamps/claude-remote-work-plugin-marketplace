@@ -37,9 +37,10 @@ export function refusalText(error) {
 }
 
 /**
- * The connection opened with one app-level token. It reconnects after a `disconnect` envelope, a close, an error, or
- * SILENCE_MS without a ping, waiting 1 second before the first retry and doubling the wait after each failed attempt up
- * to 30 seconds. An error of apps.connections.open goes to stderr, once for as long as it stays the same.
+ * The connection opened with one app-level token. It reconnects after a `disconnect` envelope, a message that is not
+ * JSON, a close, an error, or SILENCE_MS without a ping or without Slack's `hello`. It waits 1 second before the first
+ * retry and doubles the wait after each failed attempt up to 30 seconds. An error of apps.connections.open goes to
+ * stderr, once for as long as it stays the same.
  */
 class Link {
   /** The tokens this link belongs to. Only the `botToken` may change. */
