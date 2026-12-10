@@ -146,7 +146,7 @@ class SocketMode {
     }
   }
 
-  /** Closes the connection for good and resolves once it is closed. */
+  /** Closes the connection for good and resolves once it is closed, or after SOCKET_CLOSE_MS when it is not by then. */
   stop() {
     this.#stopped = true;
     clearTimeout(this.#timer);
@@ -172,8 +172,8 @@ class SocketMode {
  * A newer hub takes over from it with `handover`, answered `accepted` once this hub has given up its ownership of the
  * socket, or `refused` while this hub is handing over to another, still taking over from its own predecessor, without
  * that ownership, or exiting. The newer hub sends `claimed` once it holds the socket path. This hub then sends
- * `state`, forwards each later human reply as `event`, closes its other connections and its Socket Mode connection,
- * sends `done`, and exits.
+ * `state` and leaves every later envelope unacknowledged, for Slack to redeliver to the newer hub. It sends `done` once
+ * it has stopped its Socket Mode connection, and exits once its other connections are closed too.
  */
 class Hub {
   constructor({ path, tokens, idleMinutes }) {
@@ -193,8 +193,8 @@ class Hub {
     this.channels = new Map();
     // Replies that arrive during a takeover before the previous hub's state, which says which threads to keep.
     this.early = null;
-    // True from when this hub takes the ownership the previous hub gave up until that hub's connection closes, after its
-    // `done`.
+    // True from when this hub takes the ownership the previous hub gave up until that hub's connection closes, after
+    // its `done`.
     this.predecessor = false;
     this.handingOver = null;
     this.successor = null;
@@ -332,7 +332,8 @@ class Hub {
   // the older hub's socket. So no other hub can own the socket or claim the path once the older hub has given its
   // ownership up, even one that finds the older hub dead, and this hub never opens a connection it must give up to
   // another hub. Resolves to false when the older hub refuses or closes the connection, the path no longer holds its
-  // socket, or another hub owns the socket.
+  // socket, or another hub owns the socket. Rejects with a Failure when the Socket Mode connection does not open within
+  // SOCKET_MODE_READY_MS.
   async takeOver(queue, temporary, peerFile) {
     const claimed = await withClaimLock(this.path, async () => {
       if (fileAt(this.path) !== peerFile) return false;

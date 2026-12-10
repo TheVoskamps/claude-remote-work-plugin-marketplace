@@ -17,8 +17,9 @@ function postFailure(error, channel) {
   return new Failure(`Slack refused the message to channel ${channel}: ${error}`);
 }
 
-// Subscribes to the thread and resolves once the hub has the subscription, to a promise of the first human reply
-// in it, which rejects after ten minutes without one.
+// Subscribes to the thread and resolves once the hub has the subscription, to `{ reply }`: a promise of the first human
+// reply in it, which rejects after ten minutes without one or when the client emits `error`. The object keeps the
+// caller's await of this function from waiting for the reply as well.
 async function awaitFirstReply(client, channel, ts) {
   let settle;
   const reply = new Promise((resolve, reject) => {
