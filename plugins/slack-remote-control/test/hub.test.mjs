@@ -1226,6 +1226,18 @@ describe('the hub', () => {
       assert.equal(await postToken(client), NEW_BOT);
     });
 
+    test('with an app-token Slack refuses leaves the hub its bot-token when a later attempt fails on the network', async () => {
+      await setUp();
+      mock.botTokens.add(NEW_BOT);
+      const client = await open();
+      await connected();
+      writeTokensFile(sandbox, 'fablegate', tokensText(NEW_BOT, NEW_APP));
+      await waitFor(() => hubLog().includes('invalid_auth'), 4000, 'the refusal');
+      mock.connectionsOpenCut = true;
+      await waitFor(() => hubLog().includes('could not be opened: request_failed'), 5000, 'the network failure');
+      assert.equal(await postToken(client), BOT_TOKEN);
+    });
+
     test('with an app-token Slack refuses does not keep a newer hub from taking over with the tokens in use', async () => {
       await setUp();
       const client = await open(copyPlugin(sandbox, 'v1'));
@@ -1319,6 +1331,28 @@ describe('the hub', () => {
       await (await open()).subscribe(CHANNEL, THREAD);
       assert.deepEqual(errors, []);
       assert.equal(hubLog(), 'slack-remote-control: the Socket Mode connection could not be opened: internal_error\n');
+    });
+
+    test('fails no subscribe once a later attempt fails on the network, until Slack refuses the token again', async () => {
+      await setUp();
+      const client = await open();
+      const errors = collectErrors(client);
+      await client.subscribe(CHANNEL, THREAD);
+      const first = await connected();
+      mock.appTokens.clear();
+      first.socket.destroy();
+      await waitFor(() => errors.length > 0, 4000, 'the client to fail');
+      mock.connectionsOpenCut = true;
+      await waitFor(() => hubLog().includes('could not be opened: request_failed'), 5000, 'the network failure');
+      const other = await open();
+      const otherErrors = collectErrors(other);
+      await other.subscribe(CHANNEL, THREAD);
+      assert.deepEqual(errors, [REFUSED]);
+      assert.deepEqual(otherErrors, []);
+
+      mock.connectionsOpenCut = false;
+      await waitFor(() => otherErrors.length > 0, 8000, 'the later client to fail');
+      assert.deepEqual(otherErrors, [REFUSED]);
     });
 
     test('does not keep a newer hub from replacing one that has no connection either', async () => {

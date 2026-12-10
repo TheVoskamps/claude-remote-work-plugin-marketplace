@@ -52,6 +52,9 @@ class Link {
   /** The error Slack last refused the token with, or null once it accepts the token. */
   refusal = null;
 
+  /** The error of the last apps.connections.open to finish when Slack refused the token with it, else null. */
+  latestRefusal = null;
+
   #onEvent;
   #onHello;
   #onChange;
@@ -77,6 +80,7 @@ class Link {
       return;
     }
     this.refusal = null;
+    this.latestRefusal = null;
     let socket;
     try {
       socket = new WebSocket(answer.url);
@@ -91,7 +95,9 @@ class Link {
 
   #fail(error) {
     const refused = REFUSALS.has(error);
+    // An error that can pass by itself leaves `refusal`, since it does not say that Slack accepts the token.
     if (refused) this.refusal = error;
+    this.latestRefusal = refused ? error : null;
     if (error !== this.#reported) {
       this.#reported = error;
       const text = refused ? refusalText(error) : `the Socket Mode connection could not be opened: ${error}`;
@@ -234,10 +240,13 @@ export class SocketMode {
     return this.#current.connected;
   }
 
-  /** Slack's error while no connection is open because Slack refuses every app-level token there is, else null. */
+  /**
+   * Slack's error while no connection is open because Slack refuses every app-level token there is, else null. It is
+   * null too while the latest attempt with one of them failed with an error that can pass by itself.
+   */
   get refusal() {
-    if (this.connected || this.#current.refusal === null) return null;
-    return this.#next ? this.#next.refusal : this.#current.refusal;
+    if (this.connected || this.#current.latestRefusal === null) return null;
+    return this.#next ? this.#next.latestRefusal : this.#current.latestRefusal;
   }
 
   replace(tokens) {

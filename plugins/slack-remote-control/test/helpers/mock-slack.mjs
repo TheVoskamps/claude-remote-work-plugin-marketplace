@@ -80,6 +80,8 @@ export async function startMockSlack({
     connectionsOpenFailures: 0,
     // Bodies apps.connections.open answers with, as they stand and with status 200, before it answers normally.
     connectionsOpenBodies: [],
+    // While true, each apps.connections.open request has its connection cut without an answer.
+    connectionsOpenCut: false,
     // A promise per Web API method, which each answer to that method waits for after the request is recorded.
     holds: new Map(),
     // A promise the answer to each WebSocket close waits for, which keeps the closing connection open until then.
@@ -137,6 +139,10 @@ export async function startMockSlack({
       const params = Object.fromEntries(new URLSearchParams(body));
       mock.requests.push({ method, token, params, at: Date.now() });
       await mock.holds.get(method);
+      if (method === 'apps.connections.open' && mock.connectionsOpenCut) {
+        request.socket.destroy();
+        return;
+      }
       if (method === 'apps.connections.open' && mock.appTokens.has(token) && mock.connectionsOpenBodies.length > 0) {
         response.writeHead(200, { 'content-type': 'text/html' });
         response.end(mock.connectionsOpenBodies.shift());
