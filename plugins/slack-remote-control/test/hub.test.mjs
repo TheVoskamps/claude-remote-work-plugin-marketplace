@@ -449,6 +449,50 @@ describe('the hub', () => {
     assert.equal((await unlessLost(received)).user, 'U0HUMAN01');
   });
 
+  test('a reply that reaches the old hub after it sent its state is redelivered to the new hub and received once', async () => {
+    await setUp();
+    const newer = pluginAt('0.2.0');
+    const older = startHub(PLUGIN_ROOT);
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === older.child.pid, 5000, 'the older hub');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'its Socket Mode connection');
+    const [oldConnection] = mock.openSockets();
+    const client = await open();
+    assert.equal(client.hub.pid, older.child.pid);
+    const replies = [];
+    client.on('reply', ({ text }) => replies.push(text));
+    await client.subscribe(CHANNEL, THREAD);
+    // The old hub ends its clients' connections only after it has sent its state, so this one's end shows that it has.
+    const raw = await tryConnect(socketFile());
+    const ended = new Promise((resolve) => raw.once('end', resolve));
+    const queue = messageQueue(raw);
+    queue.send({ id: 1, op: 'hello', role: 'client', version: '0.1.0' });
+    assert.equal((await queue.next()).ok, true);
+
+    let release;
+    mock.closeHold = new Promise((resolve) => {
+      release = resolve;
+    });
+    startHub(newer);
+    await ended;
+    const envelope = { envelope_id: 'envelope-window', type: 'events_api', payload: { event: humanReply({ text: 'window' }) } };
+    await mock.send(envelope, oldConnection);
+    mock.ping(oldConnection);
+    await waitFor(() => oldConnection.pongs === 1, 2000, 'the old hub to read the reply');
+    assert.equal(oldConnection.closedAt, null);
+    release();
+    await waitFor(() => oldConnection.closedAt !== null, 5000, 'the old hub connection to close');
+    assert.ok(!mock.acks.includes('envelope-window'), 'the old hub acknowledged the reply');
+
+    const [newConnection] = mock.openSockets();
+    await mock.send(envelope, newConnection);
+    await waitFor(() => mock.acks.includes('envelope-window'), 2000, 'the new hub to acknowledge the reply');
+    // A second copy of the first reply would arrive before this one.
+    await mock.sendEvent(humanReply({ ts: '1800000000.000400', text: 'after' }), newConnection);
+    await waitFor(() => replies.includes('after'), 5000, 'the later reply');
+    assert.deepEqual(replies, ['window', 'after']);
+    assert.equal((await older.done).status, 0);
+  });
+
   test('a client whose request is in flight at a replacement receives its answer', async () => {
     await setUp();
     const older = copyPlugin(sandbox, 'v1');

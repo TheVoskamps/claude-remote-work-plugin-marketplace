@@ -74,6 +74,8 @@ export async function startMockSlack({
     connectionsOpenBodies: [],
     // A promise per Web API method, which each answer to that method waits for after the request is recorded.
     holds: new Map(),
+    // A promise the answer to each WebSocket close waits for, which keeps the closing connection open until then.
+    closeHold: null,
     // How many times the number of open sockets fell to zero after the first one opened.
     gaps: 0,
     url: '',
@@ -145,7 +147,7 @@ export async function startMockSlack({
     socket.write(
       `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
     );
-    const connection = { socket, openedAt: Date.now(), closedAt: null };
+    const connection = { socket, openedAt: Date.now(), closedAt: null, pongs: 0 };
     mock.sockets.push(connection);
     let buffer = Buffer.alloc(0);
     socket.on('data', (chunk) => {
@@ -156,9 +158,11 @@ export async function startMockSlack({
           const message = JSON.parse(payload.toString('utf8'));
           if (message.envelope_id) mock.acks.push(message.envelope_id);
         } else if (opcode === 8) {
-          socket.end(encodeFrame(8, payload));
+          Promise.resolve(mock.closeHold).then(() => socket.end(encodeFrame(8, payload)));
         } else if (opcode === 9) {
           socket.write(encodeFrame(10, payload));
+        } else if (opcode === 10) {
+          connection.pongs += 1;
         }
       }
     });
@@ -196,6 +200,9 @@ export async function startMockSlack({
     await mock.send({ envelope_id: envelopeId, type: 'events_api', payload: { event } }, connection);
     return envelopeId;
   };
+
+  /** Pings `connection`. Its `pongs` grows once the peer has read the ping, and so everything sent on it before. */
+  mock.ping = (connection) => connection.socket.write(encodeFrame(9, Buffer.alloc(0)));
 
   mock.calls = (method) => mock.requests.filter((request) => request.method === method);
 
