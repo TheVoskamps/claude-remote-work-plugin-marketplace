@@ -1,19 +1,17 @@
 import { randomBytes } from 'node:crypto';
-import { linkSync, lstatSync, renameSync } from 'node:fs';
+import { linkSync, lstatSync, renameSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { removeIfPresent, tryOwnSocket, withClaimLock } from './lib/claim-lock.mjs';
 import { CHANNEL_ID, loadConfig, normalizeChannel, readTokens } from './lib/config.mjs';
-import { Failure } from './lib/errors.mjs';
+import { Failure, failureLine } from './lib/errors.mjs';
 import { attachLines, messageQueue, tryConnect } from './lib/lines.mjs';
 import { runMain } from './lib/main.mjs';
 import { ensureHubDirectory, socketPath, WORKSPACE_NAME } from './lib/paths.mjs';
-import { compareVersions, pluginVersion, scaled, sleep } from './lib/plugin.mjs';
+import { compareVersions, pluginVersion, scaled, setLongTimeout, sleep, timeout } from './lib/plugin.mjs';
 import { callSlack } from './lib/slack-api.mjs';
+import { refusalText, SocketMode } from './lib/socket-mode.mjs';
 
-const FIRST_RETRY_MS = 1000;
-const LONGEST_RETRY_MS = 30000;
-const SOCKET_CLOSE_MS = 2000;
 const CLIENT_CLOSE_MS = 2000;
 const SOCKET_MODE_READY_MS = 15000;
 const CLAIM_RETRY_MS = 100;
@@ -21,12 +19,11 @@ const CLAIM_RETRY_MS = 100;
 // hub tries this often, CLAIM_RETRY_MS apart, before it takes the socket's owner for a running hub.
 const OWNER_ATTEMPTS = 10;
 const PATH_CHECK_MS = 1000;
+const TOKENS_CHECK_MS = 1000;
 // Longer than a client that is retrying when this hub claims the path takes to reach it and subscribe again.
 const RECONNECT_GRACE_MS = 30000;
-
-function timeout(promise, milliseconds, fallback) {
-  return Promise.race([promise, sleep(milliseconds).then(() => fallback)]);
-}
+// How many replies a hub remembers having handled, to recognize one that Slack sends again.
+const REMEMBERED_REPLIES = 1000;
 
 function statAt(path) {
   try {
@@ -42,6 +39,17 @@ function statAt(path) {
 function fileAt(path) {
   const stat = statAt(path);
   return stat && `${stat.dev} ${stat.ino} ${stat.ctimeMs}`;
+}
+
+// The tokens file at `path`, following links, as a string that changes when the file does, or the code of the error
+// that keeps it from being looked at.
+function tokensFileAt(path) {
+  try {
+    const { dev, ino, size, ctimeMs } = statSync(path);
+    return `${dev} ${ino} ${size} ${ctimeMs}`;
+  } catch (error) {
+    return error.code;
+  }
 }
 
 function threadKey(channel, ts) {
@@ -60,125 +68,31 @@ function isHumanReply(event) {
 }
 
 /**
- * The hub's one Socket Mode connection. It reconnects after a `disconnect` envelope, a close or an error, waiting
- * 1 second before the first retry and doubling the wait after each failed attempt up to 30 seconds.
- */
-class SocketMode {
-  #appToken;
-  #onEvent;
-  #socket = null;
-  #delay = FIRST_RETRY_MS;
-  #started = false;
-  #stopped = false;
-  #timer = null;
-  #markReady;
-
-  /** Resolves once the first connection has received Slack's `hello`. */
-  ready = new Promise((resolve) => {
-    this.#markReady = resolve;
-  });
-
-  constructor(appToken, onEvent) {
-    this.#appToken = appToken;
-    this.#onEvent = onEvent;
-  }
-
-  start() {
-    if (this.#started) return;
-    this.#started = true;
-    this.#open();
-  }
-
-  async #open() {
-    const answer = await callSlack('apps.connections.open', this.#appToken);
-    if (this.#stopped) return;
-    if (!answer.ok) {
-      this.#retry();
-      return;
-    }
-    let socket;
-    try {
-      socket = new WebSocket(answer.url);
-    } catch {
-      // A url WebSocket refuses, such as one that is missing or not a URL, is a failed attempt like any other.
-      this.#retry();
-      return;
-    }
-    this.#socket = socket;
-    let lost = false;
-    const lose = () => {
-      if (lost) return;
-      lost = true;
-      if (this.#socket === socket) this.#socket = null;
-      this.#retry();
-    };
-    socket.addEventListener('message', (message) => this.#receive(socket, message.data));
-    socket.addEventListener('close', lose);
-    socket.addEventListener('error', lose);
-  }
-
-  #retry() {
-    if (this.#stopped) return;
-    const delay = this.#delay;
-    this.#delay = Math.min(delay * 2, LONGEST_RETRY_MS);
-    this.#timer = setTimeout(() => this.#open(), scaled(delay));
-  }
-
-  #receive(socket, data) {
-    // Once stopped, an envelope goes unacknowledged, so Slack redelivers it to the connection that replaces this one.
-    if (this.#stopped) return;
-    let envelope;
-    try {
-      envelope = JSON.parse(data);
-    } catch {
-      socket.close();
-      return;
-    }
-    // Slack redelivers an envelope it has no acknowledgement for, so the acknowledgement goes first.
-    if (envelope.envelope_id) socket.send(JSON.stringify({ envelope_id: envelope.envelope_id }));
-    if (envelope.type === 'hello') {
-      this.#delay = FIRST_RETRY_MS;
-      this.#markReady();
-    } else if (envelope.type === 'disconnect') {
-      socket.close();
-    } else if (envelope.type === 'events_api') {
-      this.#onEvent(envelope.payload?.event);
-    }
-  }
-
-  /** Closes the connection for good and resolves once it is closed, or after SOCKET_CLOSE_MS when it is not by then. */
-  stop() {
-    this.#stopped = true;
-    clearTimeout(this.#timer);
-    const socket = this.#socket;
-    if (!socket || socket.readyState === WebSocket.CLOSED) return Promise.resolve();
-    const closed = new Promise((resolve) => socket.addEventListener('close', resolve));
-    socket.close();
-    return timeout(closed, SOCKET_CLOSE_MS);
-  }
-}
-
-/**
  * The one process that talks to Slack for a workspace. It serves clients on the workspace's socket in
  * line-delimited JSON. Each request it answers carries an `id`, which the answer repeats:
  *
  * - `{ op: 'hello', role: 'client' | 'hub', version }` answers `{ ok, version, pid }`.
  * - `{ op: 'post', channel, text, thread_ts? }` answers `{ ok, channel, ts }` or `{ ok: false, error }`.
  * - `{ op: 'subscribe', channel, ts }` answers `{ ok, channel }` or `{ ok: false, error }`; each human reply in the
- *   thread then arrives as `{ op: 'reply', channel, thread_ts, ts, user, text }`.
+ *   thread then arrives as `{ op: 'reply', channel, thread_ts, ts, user, text }`. When the hub comes to have no Slack
+ *   connection because Slack refuses the app-level token, every subscribed client gets `{ op: 'failed', error }`, and
+ *   a subscribe is refused for as long as that lasts.
  *
  * Any other op answers `{ ok: false, error: 'unknown_op' }`.
  *
  * A newer hub takes over from it with `handover`, answered `accepted` once this hub has given up its ownership of the
  * socket, or `refused` while this hub is handing over to another, still taking over from its own predecessor, without
- * that ownership, or exiting. The newer hub sends `claimed` once it holds the socket path. This hub then sends
- * `state` and leaves every later envelope unacknowledged, for Slack to redeliver to the newer hub. It sends `done` once
- * it has stopped its Socket Mode connection, and exits once its other connections are closed too.
+ * that ownership, or exiting. `accepted` carries the `tokens` this hub holds its Slack connection with, and whether
+ * that is `connected`. The newer hub sends `claimed` once it holds the socket path. This hub then sends `state` and
+ * leaves every later envelope unacknowledged, for Slack to redeliver to the newer hub. It sends `done` once it has
+ * stopped its Socket Mode connection, and exits once its other connections are closed too.
  */
 class Hub {
-  constructor({ path, tokens, idleMinutes }) {
+  constructor({ path, tokensPath, tokensFile, tokens, idleMinutes }) {
     this.path = path;
-    this.botToken = tokens.botToken;
+    this.tokensPath = tokensPath;
+    // What `tokensFileAt` returned just before the tokens file was last read.
+    this.tokensFile = tokensFile;
     this.idleMinutes = idleMinutes;
     this.version = pluginVersion();
     this.connections = new Set();
@@ -191,6 +105,10 @@ class Hub {
     // claimed the path, when its clients may not have subscribed again yet; they are dropped once that time is up.
     this.graceThreads = null;
     this.channels = new Map();
+    // The last REMEMBERED_REPLIES replies sent to a client or held, oldest first; a handover passes them on. Slack sends
+    // a reply again when its acknowledgement was lost with a dead connection, and once per app while the connections of
+    // two apps are open.
+    this.handled = new Set();
     // Replies that arrive during a takeover before the previous hub's state, which says which threads to keep.
     this.early = null;
     // True from when this hub takes the ownership the previous hub gave up until that hub's connection closes, after
@@ -203,8 +121,15 @@ class Hub {
     this.socketFile = null;
     // True once this hub closes its connections to exit; it then serves no new one.
     this.leaving = false;
-    this.idleTimer = null;
-    this.socketMode = new SocketMode(tokens.appToken, (event) => this.onEvent(event));
+    this.cancelIdleExit = () => {};
+    // Resolves to Slack's error the first time this hub has no connection because Slack refuses the app-level token.
+    this.refused = new Promise((resolve) => {
+      this.markRefused = resolve;
+    });
+    this.socketMode = new SocketMode(tokens, {
+      onEvent: (event) => this.onEvent(event),
+      onRefused: () => this.failSubscribers(),
+    });
     this.server = createServer((socket) => this.accept(socket));
     this.finished = new Promise((resolve) => {
       this.finish = resolve;
@@ -281,6 +206,7 @@ class Hub {
       this.watchPath();
       this.beginGrace();
       this.socketMode.start();
+      this.watchTokens();
       this.scheduleIdleExit();
       return;
     }
@@ -311,6 +237,40 @@ class Hub {
     }, PATH_CHECK_MS).unref();
   }
 
+  watchTokens() {
+    setInterval(() => this.checkTokens(), TOKENS_CHECK_MS).unref();
+  }
+
+  // Reads the tokens file when it changed since it was last read. One that fails a check leaves the tokens in use.
+  checkTokens() {
+    const file = tokensFileAt(this.tokensPath);
+    if (file === this.tokensFile) return;
+    this.tokensFile = file;
+    let tokens;
+    try {
+      tokens = readTokens(this.tokensPath);
+    } catch (error) {
+      process.stderr.write(failureLine(error));
+      return;
+    }
+    this.socketMode.replace(tokens);
+  }
+
+  // Slack's error while this hub has no Slack connection because Slack refuses the app-level token, else null. It
+  // checks the tokens file first, so a token replaced since the last check is tried before a client fails.
+  refusal() {
+    if (this.socketMode.refusal !== null) this.checkTokens();
+    return this.socketMode.refusal;
+  }
+
+  failSubscribers() {
+    const refusal = this.refusal();
+    if (refusal === null) return;
+    this.markRefused(refusal);
+    const connections = new Set([...this.subscribers.values()].flatMap((subscribers) => [...subscribers]));
+    for (const connection of connections) connection.send({ op: 'failed', error: refusalText(refusal) });
+  }
+
   // Takes back the ownership given up to a hub that closed its connection before it sent `claimed`. When that hub had
   // already put its own socket on the path, or another hub has since, this hub exits instead.
   async reclaimOwnership() {
@@ -330,9 +290,11 @@ class Hub {
   // claim lock from before it asks until it has claimed the path, and asks only while the path still holds `peerFile`,
   // the older hub's socket. So no other hub can own the socket or claim the path once the older hub has given its
   // ownership up, even one that finds the older hub dead, and this hub never opens a connection it must give up to
-  // another hub. Resolves to false when the older hub refuses or closes the connection, the path no longer holds its
-  // socket, or another hub owns the socket. Rejects with a Failure when the Socket Mode connection does not open within
-  // SOCKET_MODE_READY_MS.
+  // another hub. It starts from the tokens the older hub holds its connection with, so it can open one while the tokens
+  // file has an app-level token Slack refuses. When Slack refuses every token, it claims the path without a connection
+  // if the older hub has none either. Resolves to false when the older hub refuses or closes the connection, the path no
+  // longer holds its socket, or another hub owns the socket. Rejects with a Failure when Slack refuses every token
+  // while the older hub is connected, or the Socket Mode connection does not open within SOCKET_MODE_READY_MS.
   async takeOver(queue, temporary, peerFile) {
     const claimed = await withClaimLock(this.path, async () => {
       if (fileAt(this.path) !== peerFile) return false;
@@ -342,16 +304,20 @@ class Hub {
       if (!(await this.takeOwnership())) return false;
       this.predecessor = true;
       this.early = [];
-      this.socketMode.start();
-      const ready = await timeout(
-        this.socketMode.ready.then(() => true),
+      this.socketMode.start(answer.tokens);
+      this.watchTokens();
+      const problem = await timeout(
+        Promise.race([
+          this.socketMode.ready.then(() => null),
+          this.refused.then((error) => (answer.connected ? refusalText(error) : null)),
+        ]),
         SOCKET_MODE_READY_MS,
-        false,
+        `the Socket Mode connection did not open within ${SOCKET_MODE_READY_MS / 1000} seconds`,
       );
-      if (!ready) {
+      if (problem !== null) {
         await this.socketMode.stop();
         removeIfPresent(temporary);
-        throw new Failure(`the Socket Mode connection did not open within ${SOCKET_MODE_READY_MS / 1000} seconds`);
+        throw new Failure(problem);
       }
       renameSync(temporary, this.path);
       return true;
@@ -374,8 +340,9 @@ class Hub {
   }
 
   // Takes over the previous hub's state: the channel names it resolved, the threads its clients had subscribed to or
-  // it held replies for, and those held replies.
-  adopt({ channels, threads, held = [] }) {
+  // it held replies for, those held replies, and which replies it had handled.
+  adopt({ channels, threads, held = [], handled = [] }) {
+    for (const reply of handled) this.handled.add(reply);
     for (const [name, id] of channels) this.channels.set(name, id);
     for (const key of threads) {
       this.graceThreads?.delete(key);
@@ -399,7 +366,11 @@ class Hub {
       this.early.push(event);
       return;
     }
-    this.deliver(threadKey(event.channel, event.thread_ts), event);
+    const key = threadKey(event.channel, event.thread_ts);
+    const reply = `${key} ${event.ts}`;
+    if (this.handled.has(reply) || !this.deliver(key, event)) return;
+    this.handled.add(reply);
+    if (this.handled.size > REMEMBERED_REPLIES) this.handled.delete(this.handled.values().next().value);
   }
 
   // Opens the 30 seconds in which a reply in any thread with no subscriber is held, so a reply that arrives before a
@@ -413,7 +384,8 @@ class Hub {
   }
 
   // Sends a reply to the thread's subscribers. A thread with none has the reply held when its replies are held already
-  // or the 30 seconds `beginGrace` opens have not run out, and dropped otherwise.
+  // or the 30 seconds `beginGrace` opens have not run out, and dropped otherwise. Returns whether it was
+  // sent or held.
   deliver(key, event) {
     const subscribers = this.subscribers.get(key);
     if (!subscribers?.size) {
@@ -422,9 +394,10 @@ class Hub {
         this.graceThreads.add(key);
       }
       this.orphans.get(key)?.push(event);
-      return;
+      return this.orphans.has(key);
     }
     for (const connection of subscribers) connection.send(this.replyMessage(event));
+    return true;
   }
 
   replyMessage({ channel, thread_ts, ts, user, text }) {
@@ -465,7 +438,7 @@ class Hub {
           connection.role = message.role === 'hub' ? 'hub' : 'client';
           if (connection.role === 'client') {
             this.clients.add(connection);
-            clearTimeout(this.idleTimer);
+            this.cancelIdleExit();
           }
           answer({ ok: true, version: this.version, pid: process.pid });
           break;
@@ -481,10 +454,10 @@ class Hub {
             answer({ op: 'refused' });
           } else {
             this.handingOver = connection;
-            clearTimeout(this.idleTimer);
+            this.cancelIdleExit();
             this.releaseOwner();
             this.releaseOwner = null;
-            answer({ op: 'accepted' });
+            answer({ op: 'accepted', tokens: this.socketMode.held, connected: this.socketMode.connected });
           }
           break;
         case 'claimed':
@@ -516,9 +489,9 @@ class Hub {
   }
 
   scheduleIdleExit() {
-    clearTimeout(this.idleTimer);
+    this.cancelIdleExit();
     if (this.idleMinutes > 0 && this.clients.size === 0 && !this.handingOver && !this.predecessor) {
-      this.idleTimer = setTimeout(() => this.finish(), scaled(this.idleMinutes * 60000));
+      this.cancelIdleExit = setLongTimeout(() => this.finish(), scaled(this.idleMinutes * 60000));
     }
   }
 
@@ -531,6 +504,7 @@ class Hub {
       channels: [...this.channels],
       threads: [...new Set([...this.subscribers.keys(), ...this.orphans.keys()])],
       held: [...this.orphans].filter(([, events]) => events.length > 0),
+      handled: [...this.handled],
     });
     const connectionsClosed = this.closeConnections();
     await this.socketMode.stop();
@@ -587,7 +561,7 @@ class Hub {
       do {
         const params = { types: 'public_channel,private_channel', exclude_archived: 'true', limit: '1000' };
         if (cursor) params.cursor = cursor;
-        const page = await callSlack('conversations.list', this.botToken, params);
+        const page = await callSlack('conversations.list', this.socketMode.tokens.botToken, params);
         if (!page.ok) return { error: page.error };
         for (const found of page.channels ?? []) this.channels.set(found.name, found.id);
         cursor = page.response_metadata?.next_cursor ?? '';
@@ -601,7 +575,7 @@ class Hub {
     if (resolved.error) return { ok: false, error: resolved.error };
     const params = { channel: resolved.id, text };
     if (threadTs) params.thread_ts = threadTs;
-    const result = await callSlack('chat.postMessage', this.botToken, params);
+    const result = await callSlack('chat.postMessage', this.socketMode.tokens.botToken, params);
     if (!result.ok) return { ok: false, error: result.error };
     return { ok: true, channel: result.channel ?? resolved.id, ts: result.ts };
   }
@@ -609,6 +583,11 @@ class Hub {
   async subscribe(connection, { channel, ts }) {
     const resolved = await this.resolveChannel(channel);
     if (resolved.error) return { ok: false, error: resolved.error };
+    // While the name was looked up, the client may have gone or this hub may have handed over its state. The replies
+    // held for the thread then stay held, for the connection the client subscribes on next.
+    if (this.leaving || !connection.socket.writable) return { ok: true, channel: resolved.id };
+    const refusal = this.refusal();
+    if (refusal !== null) return { ok: false, error: refusalText(refusal) };
     const key = threadKey(resolved.id, ts);
     if (!this.subscribers.has(key)) this.subscribers.set(key, new Set());
     this.subscribers.get(key).add(connection);
@@ -634,8 +613,12 @@ export function run(args) {
     const config = loadConfig();
     const entry = config.workspaces.get(workspace);
     if (!entry) throw new Failure(`workspace ${workspace} is not under workspaces in ${config.path}`);
+    // Taken before the file is read, so the hub's first check finds a change made in between.
+    const tokensFile = tokensFileAt(entry.tokensPath);
     const hub = new Hub({
       path: socketPath(workspace),
+      tokensPath: entry.tokensPath,
+      tokensFile,
       tokens: readTokens(entry.tokensPath),
       idleMinutes: config.hubIdleExit,
     });

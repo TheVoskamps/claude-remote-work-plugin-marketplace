@@ -14,6 +14,7 @@ import {
   runScript,
   start,
   tokensText,
+  waitFor,
   writeTokensFile,
 } from './helpers/sandbox.mjs';
 
@@ -133,6 +134,35 @@ describe('slack-remote-control-tokens', () => {
     assert.equal(stored.mode, 0o600);
   });
 
+  test('a Save whose browser goes while Slack checks the tokens stores them and exits 0', async () => {
+    const { run, url } = await startForm();
+    let release;
+    mock.holds.set(
+      'auth.test',
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+    const browser = new AbortController();
+    const saved = fetch(url, {
+      method: 'POST',
+      body: new URLSearchParams({ 'bot-token': BOT_TOKEN, 'app-token': APP_TOKEN }),
+      signal: browser.signal,
+    });
+    await waitFor(() => mock.calls('auth.test').length === 1, 2000, 'the tokens to be checked');
+    browser.abort();
+    await assert.rejects(saved, { name: 'AbortError' });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    release();
+    mock.holds.delete('auth.test');
+    const waited = new Promise((resolve) => setTimeout(() => resolve(null), 5000).unref());
+    const result = await Promise.race([run.done, waited]);
+    run.child.kill();
+    assert.equal(result?.status, 0, 'the script did not end');
+    assert.equal(result.stdout.replace(/^form .*\n/, ''), IDENTITY);
+    assert.equal(readWithStat(tokensPath).text, tokensText());
+  });
+
   test('exits 3 when an hour passes without a successful Save', async () => {
     const { run } = await startForm({ ...sandbox.env, SLACK_REMOTE_CONTROL_TIME_SCALE: '0.0005' });
     const result = await run.done;
@@ -195,6 +225,26 @@ describe('slack-remote-control-tokens', () => {
       assert.equal(result.stdout, '');
       assert.equal(result.stderr, 'slack-remote-control: Slack refused the app-level token: invalid_auth\n');
       assertNoToken(result.stderr);
+    });
+
+    test('prints no part of a token with a line break inside it, and sends it nowhere', async () => {
+      writeTokensFile(sandbox, 'fablegate', tokensText('"xoxb-first\\nsecond"', '"xapp-first\\nsecond"'));
+      const result = await check();
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(
+        result.stderr,
+        'slack-remote-control: Slack refused the bot token: malformed_token; ' +
+          'Slack refused the app-level token: malformed_token\n',
+      );
+      assert.equal(mock.requests.length, 0);
+    });
+
+    test('takes a token with a line break after it, as a YAML block scalar has', async () => {
+      writeTokensFile(sandbox, 'fablegate', tokensText(`|\n  ${BOT_TOKEN}`, `|\n  ${APP_TOKEN}`));
+      const result = await check();
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, IDENTITY);
     });
   });
 });

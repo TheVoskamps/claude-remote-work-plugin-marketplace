@@ -146,6 +146,17 @@ describe('slack-remote-control-test', () => {
     assert.equal(result.stderr, 'slack-remote-control: no reply arrived in the test thread within ten minutes\n');
   });
 
+  test('names the error when Slack refuses the app-level token, rather than waiting for a reply', async () => {
+    writeTokensFile(sandbox, 'fablegate', tokensText(BOT_TOKEN, 'xapp-revoked'));
+    const run = startTest('git@github.com:fablegate/fablegate-infra-repo.git');
+    const waited = new Promise((resolve) => setTimeout(() => resolve(null), 8000).unref());
+    const result = await Promise.race([run.done, waited]);
+    run.child.kill();
+    assert.equal(result?.status, 1, 'the script did not end');
+    // The refusal reaches the script in answer to its subscribe, or after it.
+    assert.match(result.stderr, /^slack-remote-control: (the hub could not .*: )?Slack refused the app-level token: invalid_auth\n$/);
+  });
+
   for (const [label, origin, channel] of [
     ['not_in_channel', 'git@github.com:outsiders/app.git', 'outside'],
     ['channel_not_found', 'git@github.com:fablegate/gone-id.git', 'C0MISSING1'],

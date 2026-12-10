@@ -2,6 +2,8 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const LONGEST_TIMER_MS = 2 ** 31 - 1;
+
 /** The plugin's root directory, the one holding `.claude-plugin/plugin.json`. */
 export const PLUGIN_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 
@@ -33,4 +35,23 @@ export function scaled(milliseconds) {
 /** Resolves after `milliseconds`. */
 export function sleep(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+/** Resolves to what `promise` resolves to, or to `fallback` once `milliseconds` have passed. */
+export function timeout(promise, milliseconds, fallback) {
+  return Promise.race([promise, sleep(milliseconds).then(() => fallback)]);
+}
+
+/**
+ * Calls `callback` after `milliseconds`, however many, and returns a function that cancels it. `setTimeout` alone fires
+ * at once for a wait above LONGEST_TIMER_MS.
+ */
+export function setLongTimeout(callback, milliseconds) {
+  let timer;
+  const wait = (remaining) => {
+    const step = Math.min(remaining, LONGEST_TIMER_MS);
+    timer = setTimeout(() => (remaining > step ? wait(remaining - step) : callback()), step);
+  };
+  wait(milliseconds);
+  return () => clearTimeout(timer);
 }

@@ -433,7 +433,9 @@ describe('the hub', () => {
     raw.pause();
     const bulk = 'x'.repeat(65536);
     const ids = [];
-    for (let index = 0; index < 40; index += 1) ids.push(await mock.sendEvent(humanReply({ text: bulk })));
+    for (let index = 0; index < 40; index += 1) {
+      ids.push(await mock.sendEvent(humanReply({ ts: `18000000${10 + index}.000300`, text: bulk })));
+    }
     ids.push(await mock.sendEvent(humanReply({ text: 'last' })));
     await waitFor(() => ids.every((id) => mock.acks.includes(id)), 5000, 'the old hub to handle every reply');
 
@@ -937,5 +939,416 @@ describe('the hub', () => {
 
     await new Promise((resolve) => setTimeout(resolve, 2000));
     assert.deepEqual(errors, []);
+  });
+
+  test('a client of a stopped hub, which accepts connections and never answers, gives up after 5 seconds', async () => {
+    await setUp();
+    const hub = startHub(PLUGIN_ROOT);
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === hub.child.pid, 5000, 'the hub');
+    hub.child.kill('SIGSTOP');
+    try {
+      const began = Date.now();
+      const waited = new Promise((resolve) => setTimeout(() => resolve(null), 9000).unref());
+      const error = await Promise.race([open().catch((failure) => failure), waited]);
+      assert.equal(error?.message, `no hub for workspace fablegate answered on ${socketFile()}`);
+      assert.ok(Date.now() - began >= 5000);
+    } finally {
+      hub.child.kill('SIGCONT');
+    }
+  });
+
+  test('a hub-idle-exit longer than a timer can wait does not end the hub early', async () => {
+    await setUp({ configExtra: 'hub-idle-exit: 43200\n' });
+    const client = await open();
+    client.close();
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    assert.ok(alive(client.hub.pid));
+  });
+
+  // Connects without HubClient, so the test decides when the connection closes and nothing reconnects.
+  async function openRaw() {
+    const socket = await tryConnect(socketFile());
+    const queue = messageQueue(socket);
+    queue.send({ id: 1, op: 'hello', role: 'client', version: '0.1.0' });
+    assert.equal((await queue.next()).ok, true);
+    return { socket, queue };
+  }
+
+  // Makes every answer to `method` wait until the returned function is called.
+  function hold(method) {
+    let release;
+    mock.holds.set(
+      method,
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+    return release;
+  }
+
+  test('a client that disconnects while its subscribe is resolved takes no reply from the next subscriber', async () => {
+    await setUp();
+    const client = await open();
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'a Socket Mode connection');
+    await mock.sendEvent(humanReply({ text: 'before' }));
+    const release = hold('conversations.list');
+    const gone = await openRaw();
+    gone.queue.send({ id: 2, op: 'subscribe', channel: 'infra', ts: THREAD });
+    await waitFor(() => mock.calls('conversations.list').length === 1, 2000, 'the name to be looked up');
+    gone.socket.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await mock.sendEvent(humanReply({ ts: '1800000000.000400', text: 'after' }));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    const replies = collectReplies(client);
+    await client.subscribe(CHANNEL, THREAD);
+    await waitFor(() => replies.length === 2, 2000, 'both replies');
+    assert.deepEqual(replies, ['before', 'after']);
+  });
+
+  test('a subscribe still being resolved at a replacement receives a held reply once', async () => {
+    await setUp();
+    const client = await open(copyPlugin(sandbox, 'v1'));
+    const newer = pluginAt('0.2.0');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'a Socket Mode connection');
+    await mock.sendEvent(humanReply({ text: 'held' }));
+    const replies = collectReplies(client);
+    const release = hold('conversations.list');
+    const subscribed = client.subscribe('infra', THREAD);
+    await waitFor(() => mock.calls('conversations.list').length === 1, 2000, 'the name to be looked up');
+    await open(newer);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    release();
+    await subscribed;
+    await waitFor(() => client.hub.version === '0.2.0', 5000, 'the client to reach the new hub');
+    await mock.sendEvent(humanReply({ ts: '1800000000.000400', text: 'after' }));
+    await waitFor(() => replies.includes('after'), 5000, 'the later reply');
+    assert.deepEqual(replies, ['held', 'after']);
+  });
+
+  // The text of each reply `client` receives from now on.
+  function collectReplies(client) {
+    const replies = [];
+    client.on('reply', ({ text }) => replies.push(text));
+    return replies;
+  }
+
+  function collectErrors(client) {
+    const errors = [];
+    client.on('error', ({ message }) => errors.push(message));
+    return errors;
+  }
+
+  function hubLog() {
+    return readFileSync(join(sandbox.stateDir, 'hub', 'fablegate.log'), 'utf8');
+  }
+
+  function connected() {
+    return waitFor(() => mock.openSockets().at(-1), 2000, 'a Socket Mode connection');
+  }
+
+  describe('a Slack connection that stops working', () => {
+    test('is replaced once 30 seconds pass without a ping, though it never answers the close', async () => {
+      // At this scale 30 seconds is 600 ms.
+      await setUp({ timeScale: '0.02' });
+      const client = await open();
+      const replies = collectReplies(client);
+      await client.subscribe(CHANNEL, THREAD);
+      const dead = await connected();
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      assert.equal(mock.sockets.length, 1, 'a connection that is pinged was replaced');
+
+      await mock.sendEvent(humanReply({ text: 'acknowledged' }), dead);
+      mock.closeHold = new Promise(() => {});
+      dead.silent = true;
+      const silentAt = Date.now();
+      await waitFor(() => mock.sockets.length === 2, 3000, 'a second connection');
+      const waited = mock.sockets[1].openedAt - silentAt;
+      assert.ok(waited >= 550 && waited < 1500, `reconnected after ${waited} ms`);
+      assert.equal(dead.closedAt, null);
+
+      // Slack sends a reply again when the dead connection swallowed its acknowledgement.
+      await mock.sendEvent(humanReply({ text: 'acknowledged' }), mock.sockets[1]);
+      await mock.sendEvent(humanReply({ ts: '1800000000.000400', text: 'later' }), mock.sockets[1]);
+      await waitFor(() => replies.includes('later'), 2000, 'the later reply');
+      assert.deepEqual(replies, ['acknowledged', 'later']);
+    });
+
+    test('is replaced when it is pinged but gets no hello for 30 seconds', async () => {
+      await setUp({ timeScale: '0.02' });
+      mock.hellosWithheld = 1;
+      await open();
+      await waitFor(() => mock.sockets.length === 2, 3000, 'a second connection');
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      assert.equal(mock.sockets.length, 2);
+    });
+
+    test('is replaced after a disconnect envelope without waiting for its close', async () => {
+      await setUp();
+      await open();
+      const first = await connected();
+      mock.closeHold = new Promise(() => {});
+      await mock.send({ type: 'disconnect', reason: 'refresh_requested' }, first);
+      await waitFor(() => mock.sockets.length === 2, 3000, 'a second connection');
+      assert.equal(first.closedAt, null);
+    });
+
+    test('is replaced when apps.connections.open goes unanswered for 30 seconds', async () => {
+      await setUp({ timeScale: '0.02' });
+      hold('apps.connections.open');
+      await open();
+      await waitFor(() => mock.calls('apps.connections.open').length === 1, 2000, 'the first request');
+      mock.holds.delete('apps.connections.open');
+      await waitFor(() => mock.sockets.length === 1, 3000, 'a connection');
+      assert.match(hubLog(), /the Socket Mode connection could not be opened: request_failed/);
+    });
+
+    test('does not hold up a replacement of the hub, and its replies arrive once', async () => {
+      await setUp();
+      const client = await open(copyPlugin(sandbox, 'v1'));
+      const replies = collectReplies(client);
+      await client.subscribe(CHANNEL, THREAD);
+      const dead = await connected();
+      await mock.sendEvent(humanReply({ text: 'acknowledged' }), dead);
+      await waitFor(() => replies.length === 1, 2000, 'the first reply');
+      mock.closeHold = new Promise(() => {});
+      dead.silent = true;
+
+      const newClient = await open(pluginAt('0.2.0'));
+      assert.equal(newClient.hub.version, '0.2.0');
+      const latest = await connected();
+      assert.notEqual(latest, dead);
+      await mock.sendEvent(humanReply({ text: 'acknowledged' }), latest);
+      await mock.sendEvent(humanReply({ ts: '1800000000.000400', text: 'later' }), latest);
+      await waitFor(() => replies.includes('later'), 5000, 'the later reply');
+      assert.deepEqual(replies, ['acknowledged', 'later']);
+    });
+  });
+
+  describe('a changed tokens file', () => {
+    const NEW_BOT = 'xoxb-new-bot-token-1111111111';
+    const NEW_APP = 'xapp-new-app-token-2222222222';
+
+    function assertNoTokenLogged() {
+      const log = hubLog();
+      for (const token of [BOT_TOKEN, APP_TOKEN, NEW_BOT, NEW_APP]) assert.ok(!log.includes(token), 'a token was logged');
+    }
+
+    async function postToken(client) {
+      const answer = await client.request({ op: 'post', channel: CHANNEL, text: 'which token' });
+      assert.equal(answer.ok, true, answer.error);
+      return mock.calls('chat.postMessage').at(-1).token;
+    }
+
+    test('moves a running hub to both new tokens, opening the new connection before the old one closes', async () => {
+      await setUp();
+      mock.botTokens.add(NEW_BOT);
+      mock.appTokens.add(NEW_APP);
+      const client = await open();
+      const { pid } = client.hub;
+      const replies = collectReplies(client);
+      const errors = collectErrors(client);
+      await client.subscribe(CHANNEL, THREAD);
+      const first = await connected();
+      assert.equal(await postToken(client), BOT_TOKEN);
+      await mock.sendEvent(humanReply({ text: 'both apps' }), first);
+
+      writeTokensFile(sandbox, 'fablegate', tokensText(NEW_BOT, NEW_APP));
+      await waitFor(() => first.closedAt !== null, 4000, 'the old connection to close');
+      assert.equal(mock.gaps, 0);
+      assert.deepEqual(mock.sockets.map(({ token }) => token), [APP_TOKEN, NEW_APP]);
+      assert.equal(await postToken(client), NEW_BOT);
+      // A second app in the channel gets its own copy of a reply the first one had.
+      await mock.sendEvent(humanReply({ text: 'both apps' }));
+      await mock.sendEvent(humanReply({ ts: '1800000000.000400', text: 'new' }));
+      await waitFor(() => replies.includes('new'), 2000, 'the reply over the new connection');
+      assert.deepEqual(replies, ['both apps', 'new']);
+      assert.deepEqual(errors, []);
+      assert.equal(client.hub.pid, pid);
+      assertNoTokenLogged();
+    });
+
+    test('with only a new bot-token changes the posts and leaves the connection', async () => {
+      await setUp();
+      mock.botTokens.add(NEW_BOT);
+      const client = await open();
+      await connected();
+      writeTokensFile(sandbox, 'fablegate', tokensText(NEW_BOT));
+      await waitFor(async () => (await postToken(client)) === NEW_BOT, 4000, 'a post with the new token');
+      assert.equal(mock.sockets.length, 1);
+      assert.equal(mock.calls('apps.connections.open').length, 1);
+    });
+
+    test('that fails a check is named on stderr and changes nothing, and is read once it is repaired', async () => {
+      await setUp();
+      mock.botTokens.add(NEW_BOT);
+      const client = await open();
+      const first = await connected();
+      const path = writeTokensFile(sandbox, 'fablegate', tokensText(), 0o644);
+      const line = `slack-remote-control: ${path} is readable by group or others; run chmod 600 on it\n`;
+      await waitFor(() => hubLog().includes(line), 4000, 'the failure line');
+      assert.equal(await postToken(client), BOT_TOKEN);
+      assert.equal(first.closedAt, null);
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      assert.equal(hubLog().split(line).length, 2, 'the failure was named more than once');
+
+      writeTokensFile(sandbox, 'fablegate', tokensText(NEW_BOT));
+      await waitFor(async () => (await postToken(client)) === NEW_BOT, 4000, 'a post with the new token');
+      assertNoTokenLogged();
+    });
+
+    test('with an app-token Slack refuses leaves the hub what it had, and takes effect once Slack accepts it', async () => {
+      await setUp();
+      mock.botTokens.add(NEW_BOT);
+      const client = await open();
+      const replies = collectReplies(client);
+      const errors = collectErrors(client);
+      await client.subscribe(CHANNEL, THREAD);
+      const first = await connected();
+      writeTokensFile(sandbox, 'fablegate', tokensText(NEW_BOT, NEW_APP));
+      const tries = () => mock.calls('apps.connections.open').filter(({ token }) => token === NEW_APP);
+      await waitFor(() => tries().length === 2, 5000, 'the refused token to be tried again');
+      const wait = tries()[1].at - tries()[0].at;
+      assert.ok(wait >= 950 && wait < 1500, `tried again after ${wait} ms`);
+      assert.equal(hubLog(), 'slack-remote-control: Slack refused the app-level token: invalid_auth\n');
+      assert.equal(await postToken(client), BOT_TOKEN);
+      await mock.sendEvent(humanReply({ text: 'old' }), first);
+      await waitFor(() => replies.includes('old'), 2000, 'a reply over the old connection');
+      const other = await open();
+      await other.subscribe(CHANNEL, THREAD);
+      assert.deepEqual(errors, []);
+
+      mock.appTokens.add(NEW_APP);
+      await waitFor(() => first.closedAt !== null, 5000, 'the old connection to close');
+      assert.equal(mock.gaps, 0);
+      assert.equal(await postToken(client), NEW_BOT);
+    });
+
+    test('with an app-token Slack refuses does not keep a newer hub from taking over with the tokens in use', async () => {
+      await setUp();
+      const client = await open(copyPlugin(sandbox, 'v1'));
+      const replies = collectReplies(client);
+      const errors = collectErrors(client);
+      await client.subscribe(CHANNEL, THREAD);
+      const first = await connected();
+      writeTokensFile(sandbox, 'fablegate', tokensText(NEW_BOT, NEW_APP));
+      await waitFor(() => hubLog().includes('invalid_auth'), 4000, 'the refusal');
+
+      const newClient = await open(pluginAt('0.2.0'));
+      assert.equal(newClient.hub.version, '0.2.0');
+      await waitFor(() => first.closedAt !== null, 5000, 'the old hub connection to close');
+      assert.equal(mock.gaps, 0);
+      await waitFor(
+        () => mock.calls('apps.connections.open').filter(({ token }) => token === NEW_APP).length >= 2,
+        5000,
+        'the new hub to try the refused token',
+      );
+      assert.equal(await postToken(newClient), BOT_TOKEN);
+      await mock.sendEvent(humanReply({ text: 'after' }));
+      await waitFor(() => replies.includes('after'), 5000, 'a reply over the new hub');
+      assert.deepEqual(errors, []);
+      assertNoTokenLogged();
+    });
+
+    test('of another app at a replacement of the hub delivers a reply both apps get once', async () => {
+      await setUp();
+      mock.botTokens.add(NEW_BOT);
+      mock.appTokens.add(NEW_APP);
+      const client = await open(copyPlugin(sandbox, 'v1'));
+      const newer = pluginAt('0.2.0');
+      const replies = collectReplies(client);
+      await client.subscribe(CHANNEL, THREAD);
+      const first = await connected();
+      await mock.sendEvent(humanReply({ text: 'both apps' }), first);
+      await waitFor(() => replies.length === 1, 2000, 'the first copy');
+
+      writeTokensFile(sandbox, 'fablegate', tokensText(NEW_BOT, NEW_APP));
+      const newClient = await open(newer);
+      await waitFor(() => mock.openSockets().length === 1 && mock.openSockets()[0].token === NEW_APP, 8000, 'the new app alone');
+      assert.equal(mock.gaps, 0);
+      await mock.sendEvent(humanReply({ text: 'both apps' }));
+      await mock.sendEvent(humanReply({ ts: '1800000000.000400', text: 'after' }));
+      await waitFor(() => replies.includes('after'), 5000, 'the later reply');
+      assert.deepEqual(replies, ['both apps', 'after']);
+      assert.equal(await postToken(newClient), NEW_BOT);
+    });
+  });
+
+  describe('an app-level token Slack refuses', () => {
+    const REFUSED = 'Slack refused the app-level token: invalid_auth';
+
+    test('fails a waiting client and a subscribe with the error, until a replaced token is accepted', async () => {
+      await setUp();
+      const client = await open();
+      const errors = collectErrors(client);
+      await client.subscribe(CHANNEL, THREAD);
+      const first = await connected();
+      mock.appTokens.clear();
+      first.socket.destroy();
+      await waitFor(() => errors.length > 0, 4000, 'the client to fail');
+      assert.deepEqual(errors, [REFUSED]);
+      assert.equal(hubLog(), `slack-remote-control: ${REFUSED}\n`);
+      const other = await open();
+      await assert.rejects(other.subscribe(CHANNEL, THREAD), {
+        message: `the hub could not subscribe to thread ${THREAD} in ${CHANNEL}: ${REFUSED}`,
+      });
+      await waitFor(() => mock.calls('apps.connections.open').length >= 3, 5000, 'another retry');
+      assert.deepEqual(errors, [REFUSED]);
+
+      // The subscribe comes before the hub's next check of the file and still does not meet the old refusal.
+      mock.appTokens.add('xapp-replaced');
+      writeTokensFile(sandbox, 'fablegate', tokensText(BOT_TOKEN, 'xapp-replaced'));
+      const replies = collectReplies(other);
+      await other.subscribe(CHANNEL, THREAD);
+      await connected();
+      await mock.sendEvent(humanReply({ text: 'again' }));
+      await waitFor(() => replies.includes('again'), 2000, 'a reply over the new connection');
+    });
+
+    test('is told from an error that can pass by itself, which is named on stderr and fails no client', async () => {
+      await setUp();
+      const client = await open();
+      const errors = collectErrors(client);
+      await client.subscribe(CHANNEL, THREAD);
+      const first = await connected();
+      mock.connectionsOpenFailures = 2;
+      first.socket.destroy();
+      await waitFor(() => mock.connectionsOpenFailures === 0, 6000, 'two failed attempts');
+      await (await open()).subscribe(CHANNEL, THREAD);
+      assert.deepEqual(errors, []);
+      assert.equal(hubLog(), 'slack-remote-control: the Socket Mode connection could not be opened: internal_error\n');
+    });
+
+    test('does not keep a newer hub from replacing one that has no connection either', async () => {
+      await setUp();
+      const older = await open(copyPlugin(sandbox, 'v1'));
+      const oldPid = older.hub.pid;
+      const first = await connected();
+      mock.appTokens.clear();
+      first.socket.destroy();
+      await waitFor(() => hubLog().includes(REFUSED), 4000, 'the refusal');
+      const client = await open(pluginAt('0.2.0'));
+      assert.equal(client.hub.version, '0.2.0');
+      await waitFor(() => !alive(oldPid), 5000, 'the old hub to exit');
+      assert.equal((await client.request({ op: 'post', channel: CHANNEL, text: 'posted' })).ok, true);
+      await assert.rejects(client.subscribe(CHANNEL, THREAD), { message: new RegExp(`${REFUSED}$`) });
+    });
+
+    test('leaves a hub whose connection still works in place, and fails the newer client with the error', async () => {
+      await setUp();
+      const client = await open(copyPlugin(sandbox, 'v1'));
+      const replies = collectReplies(client);
+      const errors = collectErrors(client);
+      await client.subscribe(CHANNEL, THREAD);
+      const first = await connected();
+      mock.appTokens.clear();
+      await assert.rejects(open(pluginAt('0.2.0')), { message: REFUSED });
+      assert.equal((await askHub(sandbox, 'fablegate')).pid, client.hub.pid);
+      await mock.sendEvent(humanReply({ text: 'still here' }), first);
+      await waitFor(() => replies.includes('still here'), 2000, 'a reply over the old connection');
+      assert.deepEqual(errors, []);
+    });
   });
 });

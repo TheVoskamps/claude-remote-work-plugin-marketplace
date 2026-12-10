@@ -3,6 +3,9 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 
 const WEBSOCKET_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const PING_INTERVAL_MS = 20;
+// The payload of the pings `mock.ping` sends, which tells their pongs from those of the pings every socket gets.
+const COUNTED_PING = Buffer.from('counted');
 
 function encodeFrame(opcode, payload) {
   const { length } = payload;
@@ -54,7 +57,7 @@ function decodeFrames(buffer) {
 /**
  * Starts the mock. `channels` lists `{ id, name, member }`; `pageSize` is how many channels a conversations.list
  * page holds. The returned object records every Web API request, post, acknowledgement and WebSocket, and has
- * methods to send Socket Mode envelopes and pings.
+ * methods to send Socket Mode envelopes and pings. Every WebSocket is pinged every 20 ms until its `silent` is true.
  */
 export async function startMockSlack({
   botToken,
@@ -69,6 +72,11 @@ export async function startMockSlack({
     posts: [],
     acks: [],
     sockets: [],
+    // The tokens Slack accepts; any other is refused with invalid_auth.
+    botTokens: new Set([botToken]),
+    appTokens: new Set([appToken]),
+    // How many of the next WebSockets get no `hello`.
+    hellosWithheld: 0,
     connectionsOpenFailures: 0,
     // Bodies apps.connections.open answers with, as they stand and with status 200, before it answers normally.
     connectionsOpenBodies: [],
@@ -84,17 +92,18 @@ export async function startMockSlack({
   let nextEnvelope = 1;
 
   const handlers = {
-    'auth.test': (token) => (token === botToken ? { ok: true, team, user_id: botUser } : { ok: false, error: 'invalid_auth' }),
+    'auth.test': (token) =>
+      mock.botTokens.has(token) ? { ok: true, team, user_id: botUser } : { ok: false, error: 'invalid_auth' },
     'apps.connections.open': (token) => {
-      if (token !== appToken) return { ok: false, error: 'invalid_auth' };
+      if (!mock.appTokens.has(token)) return { ok: false, error: 'invalid_auth' };
       if (mock.connectionsOpenFailures > 0) {
         mock.connectionsOpenFailures -= 1;
         return { ok: false, error: 'internal_error' };
       }
-      return { ok: true, url: `${mock.url.replace(/^http/, 'ws')}link` };
+      return { ok: true, url: `${mock.url.replace(/^http/, 'ws')}link?token=${encodeURIComponent(token)}` };
     },
     'chat.postMessage': (token, params) => {
-      if (token !== botToken) return { ok: false, error: 'invalid_auth' };
+      if (!mock.botTokens.has(token)) return { ok: false, error: 'invalid_auth' };
       const channel = channels.find((candidate) => candidate.id === params.channel);
       if (!channel) return { ok: false, error: 'channel_not_found' };
       if (!channel.member) return { ok: false, error: 'not_in_channel' };
@@ -104,7 +113,7 @@ export async function startMockSlack({
       return { ok: true, channel: channel.id, ts };
     },
     'conversations.list': (token, params) => {
-      if (token !== botToken) return { ok: false, error: 'invalid_auth' };
+      if (!mock.botTokens.has(token)) return { ok: false, error: 'invalid_auth' };
       if (params.types !== 'public_channel,private_channel') return { ok: false, error: 'unexpected_types' };
       const start = Number(params.cursor || 0);
       const end = start + pageSize;
@@ -128,7 +137,7 @@ export async function startMockSlack({
       const params = Object.fromEntries(new URLSearchParams(body));
       mock.requests.push({ method, token, params, at: Date.now() });
       await mock.holds.get(method);
-      if (method === 'apps.connections.open' && token === appToken && mock.connectionsOpenBodies.length > 0) {
+      if (method === 'apps.connections.open' && mock.appTokens.has(token) && mock.connectionsOpenBodies.length > 0) {
         response.writeHead(200, { 'content-type': 'text/html' });
         response.end(mock.connectionsOpenBodies.shift());
         return;
@@ -147,8 +156,12 @@ export async function startMockSlack({
     socket.write(
       `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
     );
-    const connection = { socket, openedAt: Date.now(), closedAt: null, pongs: 0 };
+    const token = new URL(request.url, mock.url).searchParams.get('token');
+    const connection = { socket, token, openedAt: Date.now(), closedAt: null, pongs: 0, silent: false };
     mock.sockets.push(connection);
+    const pings = setInterval(() => {
+      if (!connection.silent && socket.writable) socket.write(encodeFrame(9, Buffer.alloc(0)));
+    }, PING_INTERVAL_MS);
     let buffer = Buffer.alloc(0);
     socket.on('data', (chunk) => {
       const { frames, rest } = decodeFrames(Buffer.concat([buffer, chunk]));
@@ -161,7 +174,7 @@ export async function startMockSlack({
           Promise.resolve(mock.closeHold).then(() => socket.end(encodeFrame(8, payload)));
         } else if (opcode === 9) {
           socket.write(encodeFrame(10, payload));
-        } else if (opcode === 10) {
+        } else if (opcode === 10 && payload.equals(COUNTED_PING)) {
           connection.pongs += 1;
         }
       }
@@ -170,10 +183,12 @@ export async function startMockSlack({
     // An HTTP server's sockets allow half-open connections, so the peer's FIN alone does not close one.
     socket.on('end', () => socket.end());
     socket.on('close', () => {
+      clearInterval(pings);
       connection.closedAt = Date.now();
       if (mock.openSockets().length === 0) mock.gaps += 1;
     });
-    socket.write(encodeFrame(1, Buffer.from(JSON.stringify({ type: 'hello' }))));
+    if (mock.hellosWithheld > 0) mock.hellosWithheld -= 1;
+    else socket.write(encodeFrame(1, Buffer.from(JSON.stringify({ type: 'hello' }))));
   });
 
   mock.openSockets = () => mock.sockets.filter((connection) => connection.closedAt === null);
@@ -202,7 +217,7 @@ export async function startMockSlack({
   };
 
   /** Pings `connection`. Its `pongs` grows once the peer has read the ping, and so everything sent on it before. */
-  mock.ping = (connection) => connection.socket.write(encodeFrame(9, Buffer.alloc(0)));
+  mock.ping = (connection) => connection.socket.write(encodeFrame(9, COUNTED_PING));
 
   mock.calls = (method) => mock.requests.filter((request) => request.method === method);
 

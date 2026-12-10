@@ -76,7 +76,9 @@ function formPage(workspace, problems) {
   );
 }
 
+// Sends a page, unless the browser has gone.
 function send(response, status, html) {
+  if (response.destroyed) return;
   response.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
   response.end(html);
 }
@@ -126,12 +128,19 @@ function serveForm(workspace, path) {
         return;
       }
       writeTokens(path, tokens);
-      const stored = `<p>The tokens for workspace ${escapeHtml(workspace)} are stored. You can close this page.</p>`;
-      send(response, 200, page('Tokens stored', stored));
-      response.on('finish', () => {
+      const finish = () => {
         stop();
         resolve(auth);
-      });
+      };
+      // A browser that has gone, or goes before it has the page, leaves the response without a `finish`.
+      if (response.destroyed) {
+        finish();
+        return;
+      }
+      response.on('finish', finish);
+      response.on('close', finish);
+      const stored = `<p>The tokens for workspace ${escapeHtml(workspace)} are stored. You can close this page.</p>`;
+      send(response, 200, page('Tokens stored', stored));
     }
 
     server.on('request', (request, response) => {

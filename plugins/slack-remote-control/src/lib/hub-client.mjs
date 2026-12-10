@@ -6,7 +6,7 @@ import { claimLockHeld } from './claim-lock.mjs';
 import { Failure, PREFIX } from './errors.mjs';
 import { attachLines, tryConnect } from './lines.mjs';
 import { ensureHubDirectory, socketPath } from './paths.mjs';
-import { compareVersions, PLUGIN_ROOT, pluginVersion, sleep } from './plugin.mjs';
+import { compareVersions, PLUGIN_ROOT, pluginVersion, sleep, timeout } from './plugin.mjs';
 
 const START_TIMEOUT_MS = 5000;
 const REPLACE_TIMEOUT_MS = 15000;
@@ -43,8 +43,9 @@ function hubFailure(started, workspace) {
 /**
  * A connection to a workspace's hub. `open` reaches the running hub, starting one when none answers and replacing
  * one older than this plugin. When the connection closes the client connects again the same way and subscribes
- * again to its threads; a failure to do so is emitted as `error`, unless `close` was called first. Each human reply
- * in a subscribed thread is emitted as `reply`: `{ channel, thread_ts, ts, user, text }`.
+ * again to its threads; a failure to do so is emitted as `error`, unless `close` was called first. So is the hub's
+ * report that no reply can arrive because Slack refuses the app-level token. Each human reply in a subscribed thread is
+ * emitted as `reply`: `{ channel, thread_ts, ts, user, text }`.
  */
 export class HubClient extends EventEmitter {
   #workspace;
@@ -81,6 +82,15 @@ export class HubClient extends EventEmitter {
     let deadline = Date.now() + START_TIMEOUT_MS;
     let started = null;
     let replacing = false;
+    // Throws the Failure that ends the wait for a hub, once there is one.
+    const checkWait = () => {
+      if (this.#closed) throw new Failure('the client is closed');
+      if (started?.exited && started.status !== 0) throw hubFailure(started, this.#workspace);
+      if (claimLockHeld(this.#path)) {
+        deadline = Math.max(deadline, Date.now() + (replacing ? REPLACE_TIMEOUT_MS : START_TIMEOUT_MS));
+      }
+      if (Date.now() > deadline) throw new Failure(`no hub for workspace ${this.#workspace} answered on ${this.#path}`);
+    };
     for (;;) {
       if (this.#closed) throw new Failure('the client is closed');
       const socket = await tryConnect(this.#path);
@@ -88,7 +98,7 @@ export class HubClient extends EventEmitter {
         // A connection destroyed while its answer was read, such as by a line that is not JSON after it, has its
         // `close` still to come. It counts as one that closed without answering, so it is never adopted and nothing
         // is sent on it.
-        const answer = await this.#greet(socket);
+        const answer = await this.#greet(socket, checkWait);
         const hub = socket.destroyed ? null : answer;
         if (hub && compareVersions(this.#version, hub.version) <= 0) {
           this.#adopted = socket;
@@ -104,29 +114,41 @@ export class HubClient extends EventEmitter {
       } else if (!started) {
         started = startHub(this.#workspace);
       }
-      if (started?.exited && started.status !== 0) throw hubFailure(started, this.#workspace);
-      if (claimLockHeld(this.#path)) {
-        deadline = Math.max(deadline, Date.now() + (replacing ? REPLACE_TIMEOUT_MS : START_TIMEOUT_MS));
-      }
-      if (Date.now() > deadline) throw new Failure(`no hub for workspace ${this.#workspace} answered on ${this.#path}`);
+      checkWait();
       await sleep(RETRY_INTERVAL_MS);
     }
   }
 
-  // Resolves to the hub's hello answer, or to null when the socket closes first; any other error rejects.
-  #greet(socket) {
+  // Resolves to the hub's hello answer, or to null when the socket closes first; any other error rejects. A stopped hub
+  // accepts a connection and never answers on it, so `checkWait` runs while there is no answer, and what it throws
+  // destroys the socket and rejects.
+  async #greet(socket, checkWait) {
     this.#socket = socket;
     this.#send = attachLines(socket, (message) => this.#receive(message));
     socket.on('close', () => this.#lost(socket));
-    return this.request({ op: 'hello', role: 'client', version: this.#version }).catch((error) => {
+    const answered = this.request({ op: 'hello', role: 'client', version: this.#version }).catch((error) => {
       if (error instanceof Failure) return null;
       throw error;
     });
+    for (;;) {
+      const answer = await timeout(answered, RETRY_INTERVAL_MS, undefined);
+      if (answer !== undefined) return answer;
+      try {
+        checkWait();
+      } catch (error) {
+        socket.destroy();
+        throw error;
+      }
+    }
   }
 
   #receive(message) {
     if (message.op === 'reply') {
       this.emit('reply', message);
+      return;
+    }
+    if (message.op === 'failed') {
+      if (!this.#closed) this.emit('error', new Failure(message.error));
       return;
     }
     const entry = this.#pending.get(message.id);
