@@ -76,7 +76,6 @@ export function claimLockHeld(path) {
   return live(lockHolder(`${path}.lock`));
 }
 
-// Sets the file's modification time to now.
 function touch(path) {
   const now = new Date();
   utimesSync(path, now, now);
