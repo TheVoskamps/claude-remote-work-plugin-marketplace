@@ -13,8 +13,9 @@ answer in Slack.
 - **Node** at or above the `engines.node` floor in the plugin's
   `package.json`, a Node 26 release. The hub's locks use the built-in
   `node:sqlite`, and the plugin has no runtime dependencies to install.
-- **`yq`**, mikefarah's, version 4 or later. Every YAML file is read and
-  written through it.
+- **`yq`**, mikefarah's, version 4 or later. `config.yml` and the
+  tokens files are read through it, and the tokens files written
+  through it.
 - A Slack workspace where you may create and install an app.
 
 Every script and the hub check Node and `yq` before doing anything else.
@@ -28,13 +29,15 @@ The app and its tokens are yours alone: nothing is shared with a
 colleague who connects the same repository.
 
 `slack-app-manifest.yaml` declares the app, named `Claude Code`. It asks
-for the bot scopes to post messages and to read messages and channel
-names in the public and private channels it is invited to, subscribes to
-the message events of those channels, and turns on Socket Mode, so Slack
-delivers events over a connection your machine opens and nothing needs
-to be reachable from the internet.
+for the bot scopes to post messages, to read messages in the public and
+private channels it is invited to, and to list channel names. It
+subscribes to the message events of the channels it is invited to, and
+turns on Socket Mode, so Slack delivers events over a connection your
+machine opens and nothing needs to be reachable from the internet.
 
-The app only sees a channel it has been invited to.
+The app reads messages only in a channel it has been invited to. It can
+list the name of every public channel in the workspace, and of the
+private channels it has been invited to.
 
 ## Connect a repository
 
@@ -146,6 +149,17 @@ reinstalling the app, run:
 slack-remote-control-tokens --workspace=<name>
 ```
 
+The command is on `PATH` for the commands a Claude Code session runs
+while the plugin is enabled, and in no other terminal. From one, run it
+by its path, `bin/slack-remote-control-tokens` in the plugin's
+directory. Claude Code keeps an installed plugin under its
+configuration directory, `~/.claude` unless `CLAUDE_CONFIG_DIR` names
+another:
+
+```bash
+~/.claude/plugins/cache/thevoskamps-remote-work/slack-remote-control/<version>/bin/slack-remote-control-tokens --workspace=<name>
+```
+
 It prints `form http://127.0.0.1:<port>/<path>`. Open that address,
 paste both tokens and save. The script checks each token with Slack
 before it stores anything; when Slack refuses one, the page says which
@@ -159,11 +173,13 @@ To check the stored tokens without changing them, add `--check`.
 
 ## The hub
 
-The hub is the one process that talks to Slack for a workspace. It holds
-the app's Socket Mode connection, posts messages, and passes each human
-reply in a thread to the programs that subscribed to that thread. Every
-other program of the plugin reaches Slack through it, so several
-sessions share one connection.
+The hub is the one process that posts messages to Slack and receives
+replies from it for a workspace. It holds the app's Socket Mode
+connection, posts messages, and passes each human reply in a thread to
+the programs that subscribed to that thread. Every other program of the
+plugin posts and receives through it, so several sessions share one
+connection. The exception is `slack-remote-control-tokens`, which
+checks tokens with Slack directly.
 
 One hub runs per workspace, per user, per machine. Nobody starts it by
 hand: a program that finds no hub starts one, detached, and programs
@@ -200,6 +216,11 @@ and subscribe to their threads again. For 30 seconds after a hub claims
 the socket, it holds a reply in a thread nobody has subscribed to, and
 hands it over when a program subscribes. After that, a reply in a
 thread with no subscriber is dropped.
+
+The exception is a thread a hub took over from the hub it replaced, one
+that hub's programs had subscribed to or it was holding replies for. The
+new hub holds replies in such a thread until a program subscribes, with
+no 30-second limit.
 
 ### `hub-idle-exit`
 
