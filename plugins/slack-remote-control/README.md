@@ -206,11 +206,13 @@ subdirectory holds, per workspace:
   path must be at most 103 bytes, the longest macOS binds; a state
   directory deep enough to exceed it is refused.
 - `<workspace>.log`, the stderr of each hub a program started. A
-  running hub writes a line there when it cannot open its Slack
-  connection, naming Slack's error, and when a changed tokens file
-  fails a check. When a hub fails to start, the program that started it
-  reports the hub's failure line as its own, and the log keeps the
-  earlier ones.
+  running hub writes a line there when its request to Slack for a
+  connection fails or Slack answers it with an error, naming the error,
+  and when a changed tokens file fails a check. It writes none when the
+  connection Slack then offers fails to open. When a hub fails to start,
+  the program that started it reports as its own the last failure line
+  written to the log since it started that hub, which during a
+  replacement can be the older hub's. The log keeps the earlier ones.
 - `<workspace>.sock.*.db`, the locks that keep two hubs off one socket.
   They are empty and stay in place between runs.
 
@@ -234,7 +236,9 @@ it does a revoked one. While that leaves the hub without a connection,
 a program waiting for a reply fails with Slack's error instead of
 waiting for a reply that cannot arrive. The hub keeps running and keeps
 trying, so it connects once the tokens are replaced. A failure that can
-pass by itself, such as a network error, fails no program.
+pass by itself, such as a network error, fails no program waiting for a
+reply. It does fail a program that is replacing an older hub, once the
+new hub has gone 15 seconds without opening its Slack connection.
 
 ### Replies while programs reconnect
 
