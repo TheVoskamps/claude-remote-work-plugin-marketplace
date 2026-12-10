@@ -72,6 +72,8 @@ export async function startMockSlack({
     connectionsOpenFailures: 0,
     // Bodies apps.connections.open answers with, as they stand and with status 200, before it answers normally.
     connectionsOpenBodies: [],
+    // A promise per Web API method, which each answer to that method waits for after the request is recorded.
+    holds: new Map(),
     // How many times the number of open sockets fell to zero after the first one opened.
     gaps: 0,
     url: '',
@@ -118,11 +120,12 @@ export async function startMockSlack({
     request.on('data', (chunk) => {
       body += chunk;
     });
-    request.on('end', () => {
+    request.on('end', async () => {
       const method = new URL(request.url, mock.url).pathname.replace(/^\/api\//, '');
       const token = (request.headers.authorization ?? '').replace(/^Bearer /, '');
       const params = Object.fromEntries(new URLSearchParams(body));
       mock.requests.push({ method, token, params, at: Date.now() });
+      await mock.holds.get(method);
       if (method === 'apps.connections.open' && token === appToken && mock.connectionsOpenBodies.length > 0) {
         response.writeHead(200, { 'content-type': 'text/html' });
         response.end(mock.connectionsOpenBodies.shift());

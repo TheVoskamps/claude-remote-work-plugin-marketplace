@@ -1,10 +1,12 @@
 import {
   closeSync,
   fstatSync,
+  futimesSync,
   linkSync,
   lstatSync,
   openSync,
   readFileSync,
+  renameSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
@@ -81,12 +83,53 @@ function touch(path) {
 }
 
 /**
+ * Whether the hub recorded as owning the socket at `path` is running and has refreshed its record lately. A hub whose
+ * connection queue is full refuses a connection as a socket nobody listens on does, so only this tells the two apart.
+ */
+export function socketOwnerRunning(path) {
+  return live(lockHolder(`${path}.owner`));
+}
+
+/**
+ * Records this process as the owner of the socket at `path`, in `<path>.owner`: writes its PID to `staged` and renames
+ * that over the record. Call it under the claim lock, before putting this hub's socket on `path`. The record is
+ * refreshed every second, through a descriptor of its own file so a successor's record is never refreshed, until the
+ * returned function is called. A record goes stale as the claim lock does.
+ */
+export function recordOwner(path, staged) {
+  const descriptor = openSync(staged, 'w', 0o600);
+  try {
+    writeFileSync(descriptor, `${process.pid}\n`);
+    renameSync(staged, `${path}.owner`);
+  } catch (error) {
+    closeSync(descriptor);
+    removeIfPresent(staged);
+    throw error;
+  }
+  const refresh = () => {
+    const now = new Date();
+    futimesSync(descriptor, now, now);
+  };
+  const refresher = setInterval(refresh, LOCK_REFRESH_MS);
+  refresher.unref();
+  return () => {
+    clearInterval(refresher);
+    closeSync(descriptor);
+  };
+}
+
+/**
  * Runs `action` while holding `<path>.lock`, so no two hubs interleave their check of the socket path with their
  * replacing of it. The lock is a file naming the holder's PID, created whole by linking it into place, which fails
  * while another hub holds it. The holder refreshes its modification time right before each attempt to link it and
  * every second while it holds it, so a lock goes stale only once its holder has stopped. A lock whose PID is not
- * running, or that has not been refreshed for 30 seconds, is removed. `mine` is the path this hub writes its own lock file at before
- * linking it; that file is removed on every exit. Resolves to what `action` resolves to.
+ * running, or that has not been refreshed for 30 seconds, is removed. `mine` is the path this hub writes its own lock
+ * file at before linking it; that file is removed on every exit. Resolves to what `action` resolves to.
+ *
+ * Removing a stale lock is not atomic: a hub reads the lock's inode, finds it stale, and then unlinks the path. A
+ * third hub can link a fresh lock in between, after a second hub removed the stale one, and the unlink then removes
+ * that fresh lock, so two hubs hold the lock at once. Only three hubs contending while the lock is stale can meet
+ * this, and the lock does not prevent it.
  */
 export async function withClaimLock(path, mine, action) {
   const lockPath = `${path}.lock`;

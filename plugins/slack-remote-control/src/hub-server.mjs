@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { linkSync, lstatSync, renameSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
-import { removeIfPresent, withClaimLock } from './lib/claim-lock.mjs';
+import { recordOwner, removeIfPresent, socketOwnerRunning, withClaimLock } from './lib/claim-lock.mjs';
 import { CHANNEL_ID, loadConfig, normalizeChannel, readTokens } from './lib/config.mjs';
 import { Failure } from './lib/errors.mjs';
 import { attachLines, messageQueue, tryConnect } from './lib/lines.mjs';
@@ -14,6 +14,7 @@ import { callSlack } from './lib/slack-api.mjs';
 const FIRST_RETRY_MS = 1000;
 const LONGEST_RETRY_MS = 30000;
 const SOCKET_CLOSE_MS = 2000;
+const CLIENT_CLOSE_MS = 2000;
 const SOCKET_MODE_READY_MS = 15000;
 const CLAIM_RETRY_MS = 100;
 // Longer than a client that is retrying when this hub claims the path takes to reach it and subscribe again.
@@ -186,6 +187,8 @@ class Hub {
     this.predecessor = false;
     this.handingOver = null;
     this.successor = null;
+    // Stops refreshing this hub's owner record; set once this hub has recorded itself as the socket's owner.
+    this.releaseOwner = null;
     this.idleTimer = null;
     this.socketMode = new SocketMode(tokens.appToken, (event) => this.onEvent(event));
     this.server = createServer((socket) => this.accept(socket));
@@ -211,7 +214,9 @@ class Hub {
   // older one, fails when something other than a hub answers there, and otherwise links its socket to the path,
   // after removing a socket file nobody answers on. A peer that accepts the connection is live however long it takes
   // to answer; only a connection that fails makes the socket file one nobody answers on, and that is checked again
-  // under the claim lock before the file is replaced. Every change to the socket path is made under that lock.
+  // under the claim lock before the file is replaced. A hub whose connection queue is full fails a connection too, so
+  // while the hub recorded as owning the socket file still runs, this hub leaves the file and exits as it does when a
+  // hub answers. Every change to the socket path and its owner record is made under that lock.
   async claim(temporary) {
     for (;;) {
       // Read before connecting, so a file put there after the peer accepted never passes for the peer's.
@@ -240,17 +245,24 @@ class Hub {
         await sleep(CLAIM_RETRY_MS);
         continue;
       }
-      const linked = await withClaimLock(this.path, `${temporary}.lock`, async () => {
+      const outcome = await withClaimLock(this.path, `${temporary}.lock`, async () => {
         const again = await tryConnect(this.path);
         if (again) {
           again.destroy();
-          return false;
+          return 'answered';
         }
+        if (fileAt(this.path) !== null && socketOwnerRunning(this.path)) return 'owned';
+        this.releaseOwner = recordOwner(this.path, `${temporary}.owner`);
         removeIfPresent(this.path);
         linkSync(temporary, this.path);
-        return true;
+        return 'linked';
       });
-      if (!linked) continue;
+      if (outcome === 'answered') continue;
+      if (outcome === 'owned') {
+        removeIfPresent(temporary);
+        this.finish();
+        return;
+      }
       removeIfPresent(temporary);
       this.beginGrace();
       this.socketMode.start();
@@ -284,6 +296,7 @@ class Hub {
         removeIfPresent(temporary);
         throw new Failure(`the Socket Mode connection did not open within ${SOCKET_MODE_READY_MS / 1000} seconds`);
       }
+      this.releaseOwner = recordOwner(this.path, `${temporary}.owner`);
       renameSync(temporary, this.path);
       return true;
     });
@@ -367,7 +380,8 @@ class Hub {
   }
 
   accept(socket) {
-    const connection = { socket, role: null, threads: new Set() };
+    // `unanswered` counts the requests received and not yet answered; `onAnswered` holds what waits for it to be 0.
+    const connection = { socket, role: null, threads: new Set(), unanswered: 0, onAnswered: [] };
     connection.send = attachLines(socket, (message) => this.receive(connection, message));
     socket.on('error', () => socket.destroy());
     socket.on('close', () => this.drop(connection));
@@ -375,6 +389,16 @@ class Hub {
 
   async receive(connection, message) {
     const answer = (fields) => connection.send({ id: message.id, ...fields });
+    connection.unanswered += 1;
+    try {
+      await this.handle(connection, message, answer);
+    } finally {
+      connection.unanswered -= 1;
+      if (connection.unanswered === 0) for (const resolve of connection.onAnswered.splice(0)) resolve();
+    }
+  }
+
+  async handle(connection, message, answer) {
     try {
       switch (message.op) {
         case 'hello':
@@ -442,12 +466,31 @@ class Hub {
       held: [...this.orphans].filter(([, events]) => events.length > 0),
     });
     this.successor = connection.send;
-    for (const client of this.clients) client.socket.destroy();
+    this.releaseOwner?.();
+    const clientsClosed = Promise.all([...this.clients].map((client) => this.closeClient(client)));
     this.server.close();
     await this.socketMode.stop();
     connection.send({ op: 'done' });
     await new Promise((resolve) => connection.socket.end(resolve));
+    await clientsClosed;
     this.finish();
+  }
+
+  // Closes a client's connection once every request it sent is answered and every write to it is flushed, so a client
+  // that reads slowly, or waits on an answer from Slack, still gets it. One that takes longer than CLIENT_CLOSE_MS is
+  // closed regardless and loses what is still pending.
+  async closeClient(connection) {
+    const { socket } = connection;
+    if (socket.destroyed) return;
+    const closed = new Promise((resolve) => socket.once('close', resolve));
+    const answered =
+      connection.unanswered === 0 ? Promise.resolve() : new Promise((resolve) => connection.onAnswered.push(resolve));
+    const ended = answered.then(() => {
+      if (!socket.destroyed) socket.end();
+      return closed;
+    });
+    await timeout(ended, CLIENT_CLOSE_MS);
+    socket.destroy();
   }
 
   // A name resolves through conversations.list, walking its pages until the name turns up; every name seen is kept

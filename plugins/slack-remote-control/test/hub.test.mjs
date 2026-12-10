@@ -212,6 +212,34 @@ describe('the hub', () => {
     await new Promise((resolve) => slow.close(resolve));
   });
 
+  test('a live hub whose connection queue is full keeps the socket, and a starting hub exits 0 without taking over', async () => {
+    await setUp();
+    const hub = startHub(PLUGIN_ROOT);
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === hub.child.pid, 5000, 'the hub');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'its Socket Mode connection');
+    const path = socketFile();
+    const inode = statSync(path).ino;
+    // A stopped hub accepts no connection, so connections fill its queue until the next one fails as on a dead socket.
+    hub.child.kill('SIGSTOP');
+    const queued = [];
+    try {
+      for (let socket = await tryConnect(path); socket; socket = await tryConnect(path)) {
+        queued.push(socket);
+        if (queued.length > 5000) throw new Error('the connection queue never filled');
+      }
+      const second = startHub(PLUGIN_ROOT);
+      await waitFor(() => second.child.exitCode !== null, 5000, 'the starting hub to exit');
+      assert.equal(second.child.exitCode, 0);
+      assert.equal(statSync(path).ino, inode);
+      assert.equal(mock.calls('apps.connections.open').length, 1);
+    } finally {
+      for (const socket of queued) socket.destroy();
+      hub.child.kill('SIGCONT');
+    }
+    // The resumed hub still has the queued connections to accept before a new one fits in its queue.
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === hub.child.pid, 5000, 'the resumed hub');
+  });
+
   test('opens Socket Mode once per connection and acknowledges every envelope', async () => {
     await setUp();
     await open();
@@ -350,6 +378,63 @@ describe('the hub', () => {
     const newClient = await open(newer);
     assert.equal((await newClient.request({ op: 'post', channel: 'infra', text: 'two' })).channel, CHANNEL);
     assert.equal(mock.calls('conversations.list').length, 1);
+  });
+
+  test('a client reading slowly across a replacement receives a reply the old hub had written to it', async () => {
+    await setUp();
+    const newer = pluginAt('0.2.0');
+    const older = startHub(PLUGIN_ROOT);
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === older.child.pid, 5000, 'the older hub');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'its Socket Mode connection');
+    const raw = await tryConnect(socketFile());
+    const queue = messageQueue(raw);
+    queue.send({ id: 1, op: 'hello', role: 'client', version: '0.1.0' });
+    await queue.next();
+    queue.send({ id: 2, op: 'subscribe', channel: CHANNEL, ts: THREAD });
+    assert.equal((await queue.next()).ok, true);
+
+    // Replies more than the socket buffers hold leave the last one waiting in the old hub's write buffer.
+    raw.pause();
+    const bulk = 'x'.repeat(65536);
+    const ids = [];
+    for (let index = 0; index < 40; index += 1) ids.push(await mock.sendEvent(humanReply({ text: bulk })));
+    ids.push(await mock.sendEvent(humanReply({ text: 'last' })));
+    await waitFor(() => ids.every((id) => mock.acks.includes(id)), 5000, 'the old hub to handle every reply');
+
+    await open(newer);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    raw.resume();
+    const received = (async () => {
+      for (let message = await queue.next(); message; message = await queue.next()) {
+        if (message.text === 'last') return message;
+      }
+      throw new Error('the connection closed without the last reply');
+    })();
+    assert.equal((await unlessLost(received)).user, 'U0HUMAN01');
+  });
+
+  test('a client whose request is in flight at a replacement receives its answer', async () => {
+    await setUp();
+    const older = copyPlugin(sandbox, 'v1');
+    const newer = pluginAt('0.2.0');
+    const oldClient = await open(older);
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'the old hub connection');
+    let release;
+    mock.holds.set(
+      'chat.postMessage',
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+    const posted = oldClient.request({ op: 'post', channel: CHANNEL, text: 'in flight' });
+    await waitFor(() => mock.calls('chat.postMessage').length === 1, 5000, 'the post to reach Slack');
+
+    await open(newer);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    release();
+    const answer = await posted;
+    assert.equal(answer.ok, true);
+    assert.equal(answer.ts, mock.posts[0].ts);
   });
 
   test('a reply held for a thread with no subscriber survives two replacements', async () => {
