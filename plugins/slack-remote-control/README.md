@@ -206,22 +206,21 @@ subdirectory holds, per workspace:
   path must be at most 103 bytes, the longest macOS binds; a state
   directory deep enough to exceed it is refused.
 - `<workspace>.log`, the stderr of each hub a program started. A
-  running hub writes a line there when its request to Slack for a
-  connection fails or Slack answers it with an error, naming the error,
-  and when a changed tokens file fails a check. It writes none when the
-  connection Slack then offers fails to open. When a hub fails to start,
-  the program that started it reports as its own the last failure line
-  written to the log since it started that hub, which during a
-  replacement can be the older hub's. The log keeps the earlier ones.
+  running hub whose request to Slack for a connection fails, or whose
+  changed tokens file fails a check, says why there. When a hub exits
+  with a failure while the program that started it waits for it, the
+  program reports as its own the last line the log gained since it
+  started that hub, when that is a failure line. During a replacement
+  the line can be the older hub's. The log keeps the earlier ones.
 - `<workspace>.sock.*.db`, the locks that keep two hubs off one socket.
   They are empty and stay in place between runs.
 
 ### Waiting for a hub
 
-A program waits up to 5 seconds for a hub to answer, and 15 when it is
-replacing an older one. It keeps waiting past that for as long as a
-running hub holds the claim on the workspace, since that hub is about
-to answer.
+A program waits up to 5 seconds for a hub to answer, and up to 15 for a
+hub it started to replace an older one. It keeps waiting past that for
+as long as a running hub holds the claim on the workspace, since that
+hub is still starting.
 
 A hub that loses its Slack connection connects again, waiting 1 second
 before the first retry and doubling up to 30 seconds. A connection that
@@ -244,9 +243,10 @@ new hub has gone 15 seconds without opening its Slack connection.
 
 When a hub exits or is replaced, its programs connect to the next hub
 and subscribe to their threads again. For 30 seconds after a hub claims
-the socket, it holds a reply in a thread nobody has subscribed to, and
-hands it over when a program subscribes. After that, a reply in a
-thread with no subscriber is dropped.
+the socket, it holds a reply in a thread with no subscriber, and hands
+it to a program that subscribes within those 30 seconds. Once they are
+up, a reply in a thread with no subscriber is dropped, a held one
+included.
 
 The exception is a thread a hub took over from the hub it replaced, one
 that hub's programs had subscribed to or it was holding replies for. The
@@ -264,19 +264,21 @@ The hub reads the value when it starts.
 ### A newer plugin version replaces a running hub
 
 Each program tells the hub its plugin version. When that is higher than
-the hub's own, a hub of the newer version takes over, started from the
-newer plugin's files, so updating the plugin needs no restart by hand.
+the hub's own, the program starts a hub of the newer version, from the
+newer plugin's files, to take over, so updating the plugin needs no
+restart by hand.
 
-The new hub opens its Slack connection before the old one closes its
-own, and takes over the channel names the old hub had looked up, its
-subscribed threads and the replies it was holding, so a reply made
-during the change still reaches the program subscribed to its thread.
+While the old hub has a Slack connection, the new hub opens its own
+before the old hub closes that one. The new hub takes over the channel
+names the old hub had looked up, its subscribed threads and the replies
+it was holding, so a reply made during the change still reaches the
+program subscribed to its thread.
 
 It also takes over the tokens the old hub was connected with, and the
-record of which replies the old hub had already passed on or held. The
-tokens let it connect while the tokens file holds an app-level token
-Slack refuses. The record keeps a reply Slack delivers a second time
-from reaching a program twice.
+record of the replies the old hub had most recently passed on or held.
+The tokens let it connect while the tokens file holds an app-level
+token Slack refuses. The record keeps a reply Slack delivers a second
+time from reaching a program twice.
 
 A program of the same or an older version is served by the hub already
 running.
