@@ -56,6 +56,7 @@ you through:
   with the scope `connections:write`;
 - pasting the bot token and the app-level token into a form served on
   `127.0.0.1`, so neither token passes through the session;
+- inviting the app to the channel;
 - adding the workspace and the route to `config.yml`, which it shows
   you filled in and you save yourself;
 - replying in Slack to the test message it posts in the channel.
@@ -125,6 +126,10 @@ private channels.
 A name may carry one leading `#`, but quote it: an unquoted `#` starts a
 YAML comment and leaves the channel empty. `general` and `'#general'`
 name the same channel.
+
+Invite the app to the channel before routing to it. The app posts only
+in a channel it is a member of, so the test message to any other
+channel fails with a line saying to invite the app.
 
 ### Tokens files
 
