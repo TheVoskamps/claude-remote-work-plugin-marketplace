@@ -1,0 +1,237 @@
+# slack-remote-control
+
+Routes a repository, or a whole organization, to a Slack channel, so
+work in that repository can post to the channel and receive the replies
+people make in a thread there.
+
+This version sets the connection up and proves it: its skill takes you
+from nothing to a routed channel, and ends with a test message you
+answer in Slack.
+
+## Requirements
+
+- **Node** at or above the `engines.node` floor in the plugin's
+  `package.json`, a Node 26 release. The hub's locks use the built-in
+  `node:sqlite`, and the plugin has no runtime dependencies to install.
+- **`yq`**, mikefarah's, version 4 or later. Every YAML file is read and
+  written through it.
+- A Slack workspace where you may create and install an app.
+
+Every script and the hub check Node and `yq` before doing anything else.
+A failed check, like every other failure, is one line on stderr starting
+`slack-remote-control:`.
+
+## Your own Slack app, per workspace
+
+Each person creates their own Slack app in each workspace they connect.
+The app and its tokens are yours alone: nothing is shared with a
+colleague who connects the same repository.
+
+`slack-app-manifest.yaml` declares the app, named `Claude Code`. It asks
+for the bot scopes to post messages and to read messages and channel
+names in the public and private channels it is invited to, subscribes to
+the message events of those channels, and turns on Socket Mode, so Slack
+delivers events over a connection your machine opens and nothing needs
+to be reachable from the internet.
+
+The app only sees a channel it has been invited to.
+
+## Connect a repository
+
+From a checkout of the repository to connect, run:
+
+```text
+/slack-remote-control:slack-connect
+```
+
+The skill asks for a short name for the Slack workspace and whether the
+route is for this repository or its whole organization. It then walks
+you through:
+
+- creating the app from a link that carries the manifest;
+- installing it to the workspace, and generating an app-level token
+  with the scope `connections:write`;
+- pasting the bot token and the app-level token into a form served on
+  `127.0.0.1`, so neither token passes through the session;
+- adding the workspace and the route to `config.yml`, which it shows
+  you filled in and you save yourself;
+- replying in Slack to the test message it posts in the channel.
+
+When tokens are already stored for the workspace name and Slack still
+accepts them, the skill reuses them and goes straight to the route.
+
+The repository is read from the checkout's `origin` remote, which must
+be `git@<host>:<owner>/<repo>`, `ssh://git@<host>/<owner>/<repo>` or
+`https://<host>/<owner>/<repo>`, with or without a trailing `.git`.
+
+## Configuration
+
+The config directory is `$XDG_CONFIG_HOME/slack-remote-control/` when
+`XDG_CONFIG_HOME` is set and non-empty, and
+`~/.config/slack-remote-control/` otherwise.
+
+### `config.yml`
+
+You write `<config-dir>/config.yml` by hand. No script and no skill of
+the plugin creates or changes it.
+
+```yaml
+schema-version: 1
+thread-prefix: Sam
+hub-idle-exit: 60
+workspaces:
+  acme:
+    tokens: workspaces/acme.yml
+routes:
+  org:github.com/acme:
+    workspace: acme
+    channel: claude-sessions
+  repo:github.com/acme/infra:
+    workspace: acme
+    channel: C0ZZZZZZZ
+```
+
+- `schema-version` is required, and is `1`.
+- `workspaces` maps a workspace name to its tokens file. The name is a
+  label you pick, of lowercase letters, digits and hyphens; Slack never
+  sees it. `tokens` is a path relative to the config directory.
+- `routes` maps a route key to a `workspace`, which names an entry under
+  `workspaces`, and a `channel`.
+- `hub-idle-exit` is optional.
+- `thread-prefix` is optional, and nothing reads it in this version.
+- A key the plugin does not know is ignored.
+
+### Route keys
+
+A route key is `repo:<host>/<owner>/<repo>` or `org:<host>/<owner>`.
+
+A repository uses its own `repo:` entry when it has one, and its owner's
+`org:` entry otherwise. The entry applies whole: a `repo:` entry takes
+nothing from the `org:` entry it overrides. Host and owner match
+ignoring ASCII case; the repository name must match exactly.
+
+When neither entry exists, the failure names both keys that would
+match.
+
+### Channels
+
+`channel` is a channel name or a channel ID. An ID, such as `C0ZZZZZZZ`,
+is used as given. A name is looked up in the workspace's public and
+private channels.
+
+A name may carry one leading `#`, but quote it: an unquoted `#` starts a
+YAML comment and leaves the channel empty. `general` and `'#general'`
+name the same channel.
+
+### Tokens files
+
+`<config-dir>/workspaces/<name>.yml` holds the tokens of your app in one
+workspace:
+
+```yaml
+schema-version: 1
+bot-token: xoxb-...
+app-token: xapp-...
+```
+
+`slack-remote-control-tokens` writes it, with mode 0600. A tokens file
+that group or others can read is refused.
+
+## Replace stored tokens
+
+To replace the tokens stored for a workspace, after rotating them or
+reinstalling the app, run:
+
+```bash
+slack-remote-control-tokens --workspace=<name>
+```
+
+It prints `form http://127.0.0.1:<port>/<path>`. Open that address,
+paste both tokens and save. The script checks each token with Slack
+before it stores anything; when Slack refuses one, the page says which
+and stays open for another try. A successful save overwrites the
+workspace's tokens file. The form closes after an hour without one.
+
+A hub reads the tokens file when it starts, so a running hub keeps the
+tokens it started with.
+
+To check the stored tokens without changing them, add `--check`.
+
+## The hub
+
+The hub is the one process that talks to Slack for a workspace. It holds
+the app's Socket Mode connection, posts messages, and passes each human
+reply in a thread to the programs that subscribed to that thread. Every
+other program of the plugin reaches Slack through it, so several
+sessions share one connection.
+
+One hub runs per workspace, per user, per machine. Nobody starts it by
+hand: a program that finds no hub starts one, detached, and programs
+that start one at the same moment end up on the same hub.
+
+The state directory is `$XDG_STATE_HOME/slack-remote-control/` when
+`XDG_STATE_HOME` is set and non-empty, and
+`~/.local/state/slack-remote-control/` otherwise. Its `hub/`
+subdirectory holds, per workspace:
+
+- `<workspace>.sock`, the Unix socket the hub listens on. The whole
+  path must be at most 103 bytes, the longest macOS binds; a state
+  directory deep enough to exceed it is refused.
+- `<workspace>.log`, the stderr of each hub a program started. When a
+  hub fails to start, the program that started it reports the hub's
+  failure line as its own, and the log keeps the earlier ones.
+- `<workspace>.sock.*.db`, the locks that keep two hubs off one socket.
+  They are empty and stay in place between runs.
+
+### Waiting for a hub
+
+A program waits up to 5 seconds for a hub to answer, and 15 when it is
+replacing an older one. It keeps waiting past that for as long as a
+running hub holds the claim on the workspace, since that hub is about
+to answer.
+
+A hub that loses its Slack connection connects again, waiting 1 second
+before the first retry and doubling up to 30 seconds.
+
+### Replies while programs reconnect
+
+When a hub exits or is replaced, its programs connect to the next hub
+and subscribe to their threads again. For 30 seconds after a hub claims
+the socket, it holds a reply in a thread nobody has subscribed to, and
+hands it over when a program subscribes. After that, a reply in a
+thread with no subscriber is dropped.
+
+### `hub-idle-exit`
+
+`hub-idle-exit` in `config.yml` is a whole number of minutes. A hub
+exits once that many minutes pass with no program connected to it. With
+`0`, or without the key, a hub never exits for being idle.
+
+The hub reads the value when it starts.
+
+### A newer plugin version replaces a running hub
+
+Each program tells the hub its plugin version. When that is higher than
+the hub's own, a hub of the newer version takes over, started from the
+newer plugin's files, so updating the plugin needs no restart by hand.
+
+The new hub opens its Slack connection before the old one closes its
+own, and takes over the channel names the old hub had looked up, its
+subscribed threads and the replies it was holding, so a reply made
+during the change still reaches the program subscribed to its thread. A
+program of the same or an older version is served
+by the hub already running.
+
+## Development
+
+Run the tests from the repository root with `pnpm test`, or from
+anywhere with `plugins/slack-remote-control/test/run.sh`. They start
+their own mock Slack and never call `slack.com`.
+
+Two environment variables exist for the tests only:
+
+- `SLACK_REMOTE_CONTROL_API_URL` replaces `https://slack.com/api/` as
+  the address every Web API request goes to.
+- `SLACK_REMOTE_CONTROL_TIME_SCALE` multiplies the plugin's long waits,
+  such as the form's hour and the idle exit, so a test runs them in
+  milliseconds.

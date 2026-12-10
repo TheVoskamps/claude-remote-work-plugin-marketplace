@@ -6,13 +6,19 @@ while away from its terminal.
 
 ## Published plugins
 
-None yet. The first, `slack-remote-control`, will let you answer an
-interactive Claude Code session from a Slack thread.
+- `slack-remote-control` — routes a repository or a whole organization
+  to a Slack channel, and proves the route with a test message you
+  answer in Slack.
 
 ## Add this marketplace
 
-The marketplace manifest, `.claude-plugin/marketplace.json`, arrives
-with the first plugin. Until then there is nothing to add or install.
+The marketplace is named `thevoskamps-remote-work`. Add it in Claude
+Code, then install a plugin from it:
+
+```text
+/plugin marketplace add TheVoskamps/claude-remote-work-plugin-marketplace
+/plugin install slack-remote-control@thevoskamps-remote-work
+```
 
 ## Contributing
 
