@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { linkSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { tryOwnSocket } from '../src/lib/claim-lock.mjs';
 import { messageQueue, tryConnect } from '../src/lib/lines.mjs';
 import { startMockSlack } from './helpers/mock-slack.mjs';
 import {
@@ -212,32 +213,67 @@ describe('the hub', () => {
     await new Promise((resolve) => slow.close(resolve));
   });
 
-  test('a live hub whose connection queue is full keeps the socket, and a starting hub exits 0 without taking over', async () => {
-    await setUp();
-    const hub = startHub(PLUGIN_ROOT);
-    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === hub.child.pid, 5000, 'the hub');
-    await waitFor(() => mock.openSockets().length === 1, 2000, 'its Socket Mode connection');
-    const path = socketFile();
-    const inode = statSync(path).ino;
-    // A stopped hub accepts no connection, so connections fill its queue until the next one fails as on a dead socket.
-    hub.child.kill('SIGSTOP');
-    const queued = [];
-    try {
-      for (let socket = await tryConnect(path); socket; socket = await tryConnect(path)) {
-        queued.push(socket);
-        if (queued.length > 5000) throw new Error('the connection queue never filled');
+  for (const [label, pausedMs] of [
+    ['just stopped', 0],
+    ['stopped for over 30 seconds', 31000],
+  ]) {
+    test(`a live hub ${label} whose connection queue is full keeps the socket, and a starting hub exits 0`, async () => {
+      await setUp();
+      const hub = startHub(PLUGIN_ROOT);
+      await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === hub.child.pid, 5000, 'the hub');
+      await waitFor(() => mock.openSockets().length === 1, 2000, 'its Socket Mode connection');
+      const path = socketFile();
+      const inode = statSync(path).ino;
+      // A stopped hub accepts no connection, so connections fill its queue until the next one fails as on a dead socket.
+      hub.child.kill('SIGSTOP');
+      const queued = [];
+      try {
+        for (let socket = await tryConnect(path); socket; socket = await tryConnect(path)) {
+          queued.push(socket);
+          if (queued.length > 5000) throw new Error('the connection queue never filled');
+        }
+        await new Promise((resolve) => setTimeout(resolve, pausedMs));
+        const second = startHub(PLUGIN_ROOT);
+        await waitFor(() => second.child.exitCode !== null, 5000, 'the starting hub to exit');
+        assert.equal(second.child.exitCode, 0);
+        assert.equal(statSync(path).ino, inode);
+        assert.equal(mock.calls('apps.connections.open').length, 1);
+      } finally {
+        for (const socket of queued) socket.destroy();
+        hub.child.kill('SIGCONT');
       }
-      const second = startHub(PLUGIN_ROOT);
-      await waitFor(() => second.child.exitCode !== null, 5000, 'the starting hub to exit');
-      assert.equal(second.child.exitCode, 0);
-      assert.equal(statSync(path).ino, inode);
-      assert.equal(mock.calls('apps.connections.open').length, 1);
-    } finally {
-      for (const socket of queued) socket.destroy();
-      hub.child.kill('SIGCONT');
-    }
-    // The resumed hub still has the queued connections to accept before a new one fits in its queue.
-    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === hub.child.pid, 5000, 'the resumed hub');
+      // The resumed hub still has the queued connections to accept before a new one fits in its queue.
+      await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === hub.child.pid, 5000, 'the resumed hub');
+    });
+  }
+
+  test('hubs started at once after the running hub is killed end as one hub', async () => {
+    await setUp();
+    const killed = startHub(PLUGIN_ROOT);
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === killed.child.pid, 5000, 'the first hub');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'its Socket Mode connection');
+    killed.child.kill('SIGKILL');
+    const runs = Array.from({ length: 8 }, () => startHub(PLUGIN_ROOT));
+    await waitFor(() => runs.filter(({ child }) => child.exitCode === null).length === 1, 10000, 'one hub left');
+    const survivor = runs.find(({ child }) => child.exitCode === null);
+    for (const { child } of runs) if (child !== survivor.child) assert.equal(child.exitCode, 0);
+    assert.equal((await askHub(sandbox, 'fablegate')).pid, survivor.child.pid);
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'one Socket Mode connection');
+    assert.equal(mock.sockets.length, 2);
+  });
+
+  test('a hub whose socket file is removed exits, and the hub a client starts replaces it', async () => {
+    await setUp();
+    const first = startHub(PLUGIN_ROOT);
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === first.child.pid, 5000, 'the first hub');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'its Socket Mode connection');
+    unlinkSync(socketFile());
+    const client = await open();
+    assert.notEqual(client.hub.pid, first.child.pid);
+    await waitFor(() => first.child.exitCode !== null, 5000, 'the first hub to exit');
+    assert.equal(first.child.exitCode, 0);
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'one Socket Mode connection');
+    assert.equal(mock.sockets.length, 2);
   });
 
   test('opens Socket Mode once per connection and acknowledges every envelope', async () => {
@@ -435,6 +471,91 @@ describe('the hub', () => {
     const answer = await posted;
     assert.equal(answer.ok, true);
     assert.equal(answer.ts, mock.posts[0].ts);
+  });
+
+  test('a post sent after the old hub ended the connection at a replacement never reaches Slack', async () => {
+    await setUp();
+    const newer = pluginAt('0.2.0');
+    const older = startHub(PLUGIN_ROOT);
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === older.child.pid, 5000, 'the older hub');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'its Socket Mode connection');
+    // Half-open, so the old hub's end leaves this side able to send, as a client that has not seen that end yet is.
+    const raw = connect({ path: socketFile(), allowHalfOpen: true });
+    raw.on('error', () => raw.destroy());
+    const ended = new Promise((resolve) => raw.once('end', resolve));
+    const queue = messageQueue(raw);
+    queue.send({ id: 1, op: 'hello', role: 'client', version: '0.1.0' });
+    assert.equal((await queue.next()).ok, true);
+
+    startHub(newer);
+    await ended;
+    assert.equal(older.child.exitCode, null);
+    queue.send({ id: 2, op: 'post', channel: CHANNEL, text: 'late' });
+    await older.done;
+    assert.equal(mock.calls('chat.postMessage').length, 0);
+    raw.destroy();
+  });
+
+  test('a connection that has not sent its hello at a replacement is closed, and what it sends then is not handled', async () => {
+    await setUp();
+    const newer = pluginAt('0.2.0');
+    const older = startHub(PLUGIN_ROOT);
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === older.child.pid, 5000, 'the older hub');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'its Socket Mode connection');
+    // A client that never closes its side keeps the old hub running for 2 seconds after it ended the connections.
+    const lingering = connect({ path: socketFile(), allowHalfOpen: true });
+    lingering.on('error', () => lingering.destroy());
+    const ended = new Promise((resolve) => lingering.once('end', resolve));
+    const greeted = messageQueue(lingering);
+    greeted.send({ id: 1, op: 'hello', role: 'client', version: '0.1.0' });
+    assert.equal((await greeted.next()).ok, true);
+    const raw = connect({ path: socketFile(), allowHalfOpen: true });
+    raw.on('error', () => raw.destroy());
+    const queue = messageQueue(raw);
+    await new Promise((resolve) => raw.once('connect', resolve));
+
+    startHub(newer);
+    await ended;
+    assert.equal(older.child.exitCode, null);
+    queue.send({ id: 1, op: 'hello', role: 'client', version: '0.1.0' });
+    queue.send({ id: 2, op: 'post', channel: CHANNEL, text: 'late' });
+    await older.done;
+    assert.equal(mock.calls('chat.postMessage').length, 0);
+    // Half-open, this side closes only when told to; by now every answer the old hub sent has arrived.
+    raw.destroy();
+    lingering.destroy();
+    assert.equal(await queue.next(), null);
+  });
+
+  test('a hub whose successor is killed before it claims the path owns the socket again and can be replaced', async () => {
+    await setUp();
+    const newer = pluginAt('0.2.0');
+    const older = startHub(PLUGIN_ROOT);
+    await waitFor(async () => (await askHub(sandbox, 'fablegate'))?.pid === older.child.pid, 5000, 'the older hub');
+    await waitFor(() => mock.openSockets().length === 1, 2000, 'its Socket Mode connection');
+    // Failed attempts keep the taking-over hub from claiming the path until it is killed.
+    mock.connectionsOpenFailures = 10;
+    const killed = startHub(newer);
+    await waitFor(() => mock.calls('apps.connections.open').length === 2, 5000, 'the takeover to open Socket Mode');
+    killed.child.kill('SIGKILL');
+    await killed.done;
+    mock.connectionsOpenFailures = 0;
+    await waitFor(
+      () => {
+        const release = tryOwnSocket(socketFile());
+        release?.();
+        return release === null;
+      },
+      2000,
+      'the older hub to own the socket',
+    );
+    assert.equal((await askHub(sandbox, 'fablegate')).pid, older.child.pid);
+
+    const client = await open(newer);
+    assert.equal(client.hub.version, '0.2.0');
+    assert.equal((await older.done).status, 0);
+    assert.equal(mock.gaps, 0);
+    assert.equal(mock.openSockets().length, 1);
   });
 
   test('a reply held for a thread with no subscriber survives two replacements', async () => {

@@ -1,32 +1,22 @@
-import {
-  closeSync,
-  fstatSync,
-  futimesSync,
-  linkSync,
-  lstatSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  utimesSync,
-  writeFileSync,
-} from 'node:fs';
+import { unlinkSync } from 'node:fs';
+import { Database } from 'node:sqlite';
 import { sleep } from './plugin.mjs';
 
 const CLAIM_RETRY_MS = 100;
-// How often a holder refreshes the lock's modification time.
-const LOCK_REFRESH_MS = 1000;
-// A lock not refreshed for this long was left by a holder whose event loop no longer runs, such as one whose PID now
-// names another process.
-const STALE_LOCK_MS = 30000;
+// SQLite's result codes for a database another connection has locked and for a file it cannot open. An error's
+// `errcode` can carry more detail above these low 8 bits.
+const SQLITE_BUSY = 5;
+const SQLITE_CANTOPEN = 14;
 
-function inodeAt(path) {
-  try {
-    return lstatSync(path).ino;
-  } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  }
+function resultCode(error) {
+  return error.errcode & 0xff;
+}
+
+// The lock a holder of the claim lock takes as well, for `claimLockHeld` to ask about. Asking locks a file for the
+// length of a read, so the claim lock itself is never asked about: a process stopped in that read would keep every hub
+// from it.
+function shownFile(path) {
+  return `${path}.claimed.db`;
 }
 
 /** Removes the file at `path`, when there is one. */
@@ -38,127 +28,86 @@ export function removeIfPresent(path) {
   }
 }
 
-// Whether a process with `pid` is running. One this user may not signal answers EPERM, and that counts as running.
-function processAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+// Tries once to lock `file`, an empty SQLite database, with an exclusive transaction. Returns a function that releases
+// the lock, or null when another connection has `file` locked. The operating system releases the lock when this
+// process ends, and keeps it while this process is stopped. The file itself is never removed: a lock belongs to the
+// file it was taken on, so a second file at the same path would be a second lock. The caller must keep the returned
+// function for as long as it needs the lock, since a database nothing refers to is closed when it is collected.
+function tryLock(file) {
+  const database = new Database(file, { timeout: 0 });
   try {
-    process.kill(pid, 0);
-    return true;
+    // With its journal in memory, a holder that is killed leaves no journal file for the next connection to clear.
+    database.exec('PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE');
   } catch (error) {
-    return error.code === 'EPERM';
-  }
-}
-
-// The lock at `lockPath` as `{ inode, pid, ageMs }`, read through one descriptor so the three belong to one file, or
-// null when there is none. `ageMs` counts from the holder's last refresh.
-function lockHolder(lockPath) {
-  let descriptor;
-  try {
-    descriptor = openSync(lockPath, 'r');
-  } catch (error) {
-    if (error.code === 'ENOENT') return null;
+    database.close();
+    if (resultCode(error) === SQLITE_BUSY) return null;
     throw error;
   }
-  try {
-    const { ino, mtimeMs } = fstatSync(descriptor);
-    return { inode: ino, pid: Number(readFileSync(descriptor, 'utf8').trim()), ageMs: Date.now() - mtimeMs };
-  } finally {
-    closeSync(descriptor);
-  }
+  return () => database.close();
 }
 
-function live(holder) {
-  return holder !== null && processAlive(holder.pid) && holder.ageMs <= STALE_LOCK_MS;
-}
-
-/** Whether a running holder has the claim lock of the socket at `path` and has refreshed it lately. */
-export function claimLockHeld(path) {
-  return live(lockHolder(`${path}.lock`));
-}
-
-function touch(path) {
-  const now = new Date();
-  utimesSync(path, now, now);
-}
-
-/**
- * Whether the hub recorded as owning the socket at `path` is running and has refreshed its record lately. A hub whose
- * connection queue is full refuses a connection as a socket nobody listens on does, so only this tells the two apart.
- */
-export function socketOwnerRunning(path) {
-  return live(lockHolder(`${path}.owner`));
-}
-
-/**
- * Records this process as the owner of the socket at `path`, in `<path>.owner`: writes its PID to `staged` and renames
- * that over the record. Call it under the claim lock, before putting this hub's socket on `path`. The record is
- * refreshed every second, through a descriptor of its own file so a successor's record is never refreshed, until the
- * returned function is called. A record goes stale as the claim lock does.
- */
-export function recordOwner(path, staged) {
-  const descriptor = openSync(staged, 'w', 0o600);
-  try {
-    writeFileSync(descriptor, `${process.pid}\n`);
-    renameSync(staged, `${path}.owner`);
-  } catch (error) {
-    closeSync(descriptor);
-    removeIfPresent(staged);
-    throw error;
-  }
-  const refresh = () => {
-    const now = new Date();
-    futimesSync(descriptor, now, now);
-  };
-  const refresher = setInterval(refresh, LOCK_REFRESH_MS);
-  refresher.unref();
+// Shows `claimLockHeld` that this process holds the claim lock, until the returned function is called. A process that
+// is asking at this moment puts that off to a later attempt, and never holds up the caller.
+function showHeld(path) {
+  let release = tryLock(shownFile(path));
+  const retry = setInterval(() => {
+    release ??= tryLock(shownFile(path));
+    if (release) clearInterval(retry);
+  }, CLAIM_RETRY_MS);
   return () => {
-    clearInterval(refresher);
-    closeSync(descriptor);
+    clearInterval(retry);
+    release?.();
   };
 }
 
 /**
- * Runs `action` while holding `<path>.lock`, so no two hubs interleave their check of the socket path with their
- * replacing of it. The lock is a file naming the holder's PID, created whole by linking it into place, which fails
- * while another hub holds it. The holder refreshes its modification time right before each attempt to link it and
- * every second while it holds it, so a lock goes stale only once its holder has stopped. A lock whose PID is not
- * running, or that has not been refreshed for 30 seconds, is removed. `mine` is the path this hub writes its own lock
- * file at before linking it; that file is removed on every exit. Resolves to what `action` resolves to.
- *
- * Removing a stale lock is not atomic: a hub reads the lock's inode, finds it stale, and then unlinks the path. A
- * third hub can link a fresh lock in between, after a second hub removed the stale one, and the unlink then removes
- * that fresh lock, so two hubs hold the lock at once. Only three hubs contending while the lock is stale can meet
- * this, and the lock does not prevent it.
+ * Whether a running hub has the claim lock of the socket at `path`. Asking never keeps a hub from a lock it needs, and
+ * a process that is asking never passes for a holder to another.
  */
-export async function withClaimLock(path, mine, action) {
-  const lockPath = `${path}.lock`;
-  writeFileSync(mine, `${process.pid}\n`, { mode: 0o600 });
+export function claimLockHeld(path) {
+  let database;
   try {
-    for (;;) {
-      // `mine` may have waited here longer than a lock stays fresh, so it is refreshed before it becomes the lock.
-      touch(mine);
-      try {
-        linkSync(mine, lockPath);
-        break;
-      } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-      }
-      const holder = lockHolder(lockPath);
-      if (holder && !live(holder)) {
-        if (inodeAt(lockPath) === holder.inode) removeIfPresent(lockPath);
-        continue;
-      }
-      await sleep(CLAIM_RETRY_MS);
-    }
-    // `mine` and the lock are one file, so refreshing `mine` refreshes the lock.
-    const refresher = setInterval(() => touch(mine), LOCK_REFRESH_MS);
+    database = new Database(shownFile(path), { readOnly: true, timeout: 0 });
+    database.exec('SELECT count(*) FROM sqlite_schema');
+    return false;
+  } catch (error) {
+    if (resultCode(error) === SQLITE_BUSY) return true;
+    // No hub has made the file yet.
+    if (resultCode(error) === SQLITE_CANTOPEN) return false;
+    throw error;
+  } finally {
+    database?.close();
+  }
+}
+
+/**
+ * Tries once to make this process the owner of the socket at `path`. Returns a function that gives the ownership up,
+ * or null while another process has it. A hub whose connection queue is full refuses a connection as a socket nobody
+ * listens on does, so only this tells the two apart.
+ */
+export function tryOwnSocket(path) {
+  return tryLock(`${path}.owner.db`);
+}
+
+/**
+ * Runs `action` while holding the claim lock of the socket at `path`, so no two hubs interleave their check of the
+ * socket path with their replacing of it. Waits for as long as another process holds the lock. Resolves to what
+ * `action` resolves to.
+ */
+export async function withClaimLock(path, action) {
+  let release = tryLock(`${path}.claim.db`);
+  while (!release) {
+    await sleep(CLAIM_RETRY_MS);
+    release = tryLock(`${path}.claim.db`);
+  }
+  try {
+    const hide = showHeld(path);
     try {
       return await action();
     } finally {
-      clearInterval(refresher);
-      if (inodeAt(lockPath) === inodeAt(mine)) removeIfPresent(lockPath);
+      hide();
     }
   } finally {
-    removeIfPresent(mine);
+    release();
   }
 }
