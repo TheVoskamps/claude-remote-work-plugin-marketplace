@@ -171,8 +171,15 @@ before it stores anything; when Slack refuses one, the page says which
 and stays open for another try. A successful save overwrites the
 workspace's tokens file. The form closes after an hour without one.
 
-A hub reads the tokens file when it starts, so a running hub keeps the
-tokens it started with.
+A running hub needs no restart. It checks the tokens file once a second
+and reads it when it changed, whether the form or an edit by hand
+changed it. It posts with the new bot token from then on. For a new
+app-level token it opens a Slack connection with that token before it
+closes the one it has, and its programs stay connected throughout.
+
+When the changed file fails a check, or Slack refuses the new app-level
+token, the hub keeps the tokens and the connection it has, says why in
+its log, and goes on trying a refused token.
 
 To check the stored tokens without changing them, add `--check`.
 
@@ -198,9 +205,12 @@ subdirectory holds, per workspace:
 - `<workspace>.sock`, the Unix socket the hub listens on. The whole
   path must be at most 103 bytes, the longest macOS binds; a state
   directory deep enough to exceed it is refused.
-- `<workspace>.log`, the stderr of each hub a program started. When a
-  hub fails to start, the program that started it reports the hub's
-  failure line as its own, and the log keeps the earlier ones.
+- `<workspace>.log`, the stderr of each hub a program started. A
+  running hub writes a line there when it cannot open its Slack
+  connection, naming Slack's error, and when a changed tokens file
+  fails a check. When a hub fails to start, the program that started it
+  reports the hub's failure line as its own, and the log keeps the
+  earlier ones.
 - `<workspace>.sock.*.db`, the locks that keep two hubs off one socket.
   They are empty and stay in place between runs.
 
@@ -212,7 +222,19 @@ running hub holds the claim on the workspace, since that hub is about
 to answer.
 
 A hub that loses its Slack connection connects again, waiting 1 second
-before the first retry and doubling up to 30 seconds.
+before the first retry and doubling up to 30 seconds. A connection that
+stays silent counts as lost: Slack pings an open connection, and after
+30 seconds without a ping the hub replaces it. That is what recovers a
+connection that died unnoticed, as when the machine slept. An attempt
+to connect that Slack leaves unanswered for 30 seconds fails the same
+way.
+
+A retry cannot help when Slack refuses the app-level token itself, as
+it does a revoked one. While that leaves the hub without a connection,
+a program waiting for a reply fails with Slack's error instead of
+waiting for a reply that cannot arrive. The hub keeps running and keeps
+trying, so it connects once the tokens are replaced. A failure that can
+pass by itself, such as a network error, fails no program.
 
 ### Replies while programs reconnect
 
@@ -244,9 +266,16 @@ newer plugin's files, so updating the plugin needs no restart by hand.
 The new hub opens its Slack connection before the old one closes its
 own, and takes over the channel names the old hub had looked up, its
 subscribed threads and the replies it was holding, so a reply made
-during the change still reaches the program subscribed to its thread. A
-program of the same or an older version is served
-by the hub already running.
+during the change still reaches the program subscribed to its thread.
+
+It also takes over the tokens the old hub was connected with, and the
+record of which replies the old hub had already passed on or held. The
+tokens let it connect while the tokens file holds an app-level token
+Slack refuses. The record keeps a reply Slack delivers a second time
+from reaching a program twice.
+
+A program of the same or an older version is served by the hub already
+running.
 
 ## Development
 

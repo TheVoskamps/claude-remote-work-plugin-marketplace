@@ -20,4 +20,6 @@ Slack channel.
 - The hub, one process per workspace, holds the Socket Mode connection
   and serves every other program over a Unix socket. It starts on
   demand, can exit when idle, and is replaced by the hub of a newer
-  plugin version while its Slack connection stays open.
+  plugin version while its Slack connection stays open. A running hub
+  picks up replaced tokens without a restart, and replaces a Slack
+  connection that has gone silent.
