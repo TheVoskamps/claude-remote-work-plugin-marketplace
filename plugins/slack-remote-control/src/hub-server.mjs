@@ -76,7 +76,8 @@ function isHumanReply(event) {
  * - `{ op: 'subscribe', channel, ts }` answers `{ ok, channel }` or `{ ok: false, error }`; each human reply in the
  *   thread then arrives as `{ op: 'reply', channel, thread_ts, ts, user, text }`. When the hub comes to have no Slack
  *   connection because Slack refuses the app-level token, every subscribed client gets `{ op: 'failed', error }`, and
- *   a subscribe is refused for as long as that lasts.
+ *   a subscribe is refused for as long as that lasts. It stops lasting while the latest attempt to connect failed for
+ *   another reason, such as the network, and every subscribed client gets `failed` again when Slack next refuses.
  *
  * Any other op answers `{ ok: false, error: 'unknown_op' }`.
  *
@@ -256,8 +257,8 @@ class Hub {
     this.socketMode.replace(tokens);
   }
 
-  // Slack's error while this hub has no Slack connection because Slack refuses the app-level token, else null. It
-  // checks the tokens file first, so a token replaced since the last check is tried before a client fails.
+  // The `refusal` of `socketMode`. When there is one, it checks the tokens file first, so a token replaced since the
+  // last check is tried before a client fails.
   refusal() {
     if (this.socketMode.refusal !== null) this.checkTokens();
     return this.socketMode.refusal;
