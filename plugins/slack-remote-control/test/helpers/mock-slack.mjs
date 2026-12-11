@@ -56,8 +56,9 @@ function decodeFrames(buffer) {
 
 /**
  * Starts the mock. `channels` lists `{ id, name, member, archived }`, and stays the mock's `channels`, which a test
- * may change; `pageSize` is how many channels a conversations.list page holds. The returned object records every Web API request, post, acknowledgement and WebSocket, and has
- * methods to send Socket Mode envelopes and pings. Every WebSocket is pinged every 20 ms until its `silent` is true.
+ * may change; `pageSize` is how many channels a conversations.list page holds. The returned object records every Web
+ * API request, post, acknowledgement and WebSocket, and has methods to send Socket Mode envelopes and pings. Every
+ * WebSocket is pinged every 20 ms until its `silent` is true.
  */
 export async function startMockSlack({
   botToken,

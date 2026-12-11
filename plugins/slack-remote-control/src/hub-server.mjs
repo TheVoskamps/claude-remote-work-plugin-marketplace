@@ -599,6 +599,8 @@ class Hub {
 
   // Finds a name through conversations.list, walking its pages until it turns up, and keeps every name seen on them.
   async lookUpChannel(name) {
+    // Forgets every name when the bot token has changed, and this name's kept ID, which a walk that fails or does not
+    // find the name must not leave in place.
     this.keptChannel(name);
     this.channels.delete(name);
     const { botToken } = this.socketMode.tokens;
