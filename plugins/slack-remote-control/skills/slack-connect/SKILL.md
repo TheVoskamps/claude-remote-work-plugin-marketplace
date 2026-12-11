@@ -57,7 +57,10 @@ bare name; the plugin puts them on `PATH`.
    otherwise. A new file also needs `schema-version: 1` at the top. In
    a file that already has `workspaces:` or `routes:`, add each entry
    under the existing key, never as a second `workspaces:` or `routes:`
-   block. Quote a channel name that starts with `#`.
+   block. Write the channel in single quotes, doubling any `'` inside
+   it, so YAML reads it as the string the person gave — unquoted, a
+   name such as `#general`, `2024_01`, `0123` or `true` loads as
+   something else.
 
    ```yaml
    workspaces:
@@ -66,7 +69,7 @@ bare name; the plugin puts them on `PATH`.
    routes:
      <route key>:
        workspace: <name>
-       channel: <channel name or ID>
+       channel: '<channel name or ID>'
    ```
 
    Wait until the person says the file is saved.
