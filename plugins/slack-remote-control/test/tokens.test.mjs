@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 import { get as httpGet } from 'node:http';
 import { join } from 'node:path';
 import { after, before, beforeEach, describe, test } from 'node:test';
@@ -15,6 +15,7 @@ import {
   start,
   tokensText,
   waitFor,
+  writeConfig,
   writeTokensFile,
 } from './helpers/sandbox.mjs';
 
@@ -134,6 +135,37 @@ describe('slack-remote-control-tokens', () => {
     assert.equal(stored.mode, 0o600);
   });
 
+  test('a Save and --check use the tokens path config.yml gives the workspace', async () => {
+    const configured = join(sandbox.configDir, 'secrets', 'fablegate-tokens.yml');
+    writeConfig(sandbox, 'schema-version: 1\nworkspaces:\n  fablegate:\n    tokens: secrets/fablegate-tokens.yml\n');
+    const { run, url } = await startForm();
+    await save(url, BOT_TOKEN, APP_TOKEN);
+    assert.equal((await run.done).status, 0);
+    assert.equal(readWithStat(configured).text, tokensText());
+    assert.equal(existsSync(tokensPath), false);
+    const checked = await runScript('slack-remote-control-tokens', ['--workspace=fablegate', '--check'], {
+      env: sandbox.env,
+      cwd: sandbox.root,
+    });
+    assert.equal(checked.status, 0, checked.stderr);
+    assert.equal(checked.stdout, IDENTITY);
+    rmSync(configured);
+    const missing = await runScript('slack-remote-control-tokens', ['--workspace=fablegate', '--check'], {
+      env: sandbox.env,
+      cwd: sandbox.root,
+    });
+    assert.equal(missing.status, 4);
+    assert.equal(missing.stderr, `slack-remote-control: there is no tokens file at ${configured}\n`);
+  });
+
+  test('a Save uses workspaces/<name>.yml when config.yml has no entry for the workspace', async () => {
+    writeConfig(sandbox, 'schema-version: 1\nworkspaces:\n  acme:\n    tokens: secrets/acme.yml\n');
+    const { run, url } = await startForm();
+    await save(url, BOT_TOKEN, APP_TOKEN);
+    assert.equal((await run.done).status, 0);
+    assert.equal(readWithStat(tokensPath).text, tokensText());
+  });
+
   test('a Save whose browser goes while Slack checks the tokens stores them and exits 0', async () => {
     const { run, url } = await startForm();
     let release;
@@ -225,6 +257,33 @@ describe('slack-remote-control-tokens', () => {
       assert.equal(result.stdout, '');
       assert.equal(result.stderr, 'slack-remote-control: Slack refused the app-level token: invalid_auth\n');
       assertNoToken(result.stderr);
+    });
+
+    test('exits 1 naming the method and the timeout when Slack does not answer a check for 30 seconds', async () => {
+      writeTokensFile(sandbox, 'fablegate', tokensText());
+      let release;
+      mock.holds.set(
+        'auth.test',
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+      );
+      try {
+        // At this scale 30 seconds is 300 ms.
+        const result = await runScript('slack-remote-control-tokens', ['--workspace=fablegate', '--check'], {
+          env: { ...sandbox.env, SLACK_REMOTE_CONTROL_TIME_SCALE: '0.01' },
+          cwd: sandbox.root,
+        });
+        assert.equal(result.status, 1);
+        assert.equal(result.stdout, '');
+        assert.equal(
+          result.stderr,
+          'slack-remote-control: Slack refused the bot token: auth.test got no response within 30 seconds\n',
+        );
+      } finally {
+        mock.holds.delete('auth.test');
+        release();
+      }
     });
 
     test('prints no part of a token with a line break inside it, and sends it nowhere', async () => {

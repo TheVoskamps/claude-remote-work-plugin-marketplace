@@ -286,6 +286,20 @@ describe('the hub', () => {
     await waitFor(() => [...ids, 'envelope-slash'].every((id) => mock.acks.includes(id)), 2000, 'acknowledgements');
   });
 
+  test('a client line that is not a JSON object closes that connection and the hub serves its other clients', async () => {
+    await setUp();
+    const client = await open();
+    for (const line of ['null', '1', '"text"', '[]', '[{"op":"hello"}]', 'not json']) {
+      const socket = await tryConnect(socketFile());
+      const closed = new Promise((resolve) => socket.once('close', resolve));
+      socket.write(`${line}\n`);
+      await unlessLost(closed);
+    }
+    assert.ok(alive(client.hub.pid));
+    const answer = await client.request({ op: 'post', channel: CHANNEL, text: 'still served' });
+    assert.equal(answer.ok, true, answer.error);
+  });
+
   test('after a disconnect envelope or a closed socket it connects again, backing off from 1 second to 30', async () => {
     // At this scale 1 second is 20 ms and 30 seconds 600 ms.
     await setUp({ timeScale: '0.02' });
@@ -414,6 +428,81 @@ describe('the hub', () => {
     const newClient = await open(newer);
     assert.equal((await newClient.request({ op: 'post', channel: 'infra', text: 'two' })).channel, CHANNEL);
     assert.equal(mock.calls('conversations.list').length, 1);
+  });
+
+  test('asks Slack for a channel name again once 10 minutes pass since it found it, and not before', async () => {
+    // At this scale 10 minutes is 6 seconds.
+    await setUp({ timeScale: '0.01' });
+    const client = await open();
+    const lists = () => mock.calls('conversations.list');
+    const post = async () => {
+      const answer = await client.request({ op: 'post', channel: 'infra', text: 'by name' });
+      assert.equal(answer.channel, CHANNEL, answer.error);
+    };
+    await post();
+    await post();
+    assert.equal(lists().length, 1);
+    await waitFor(
+      async () => {
+        await post();
+        return lists().length === 2;
+      },
+      10000,
+      'the name to be asked for again',
+    );
+    const wait = lists()[1].at - lists()[0].at;
+    assert.ok(wait >= 5990 && wait < 7000, `asked again after ${wait} ms`);
+    assert.equal(mock.calls('chat.postMessage').length, mock.posts.length);
+  });
+
+  for (const [label, replace] of [
+    ['is archived', (channel) => Object.assign(channel, { archived: true })],
+    ['is gone', (channel) => Object.assign(channel, { id: 'C0DELETED1', name: 'deleted' })],
+  ]) {
+    test(`looks a name up again and posts once more when the channel of the kept ID ${label}`, async () => {
+      await setUp();
+      const client = await open();
+      const post = () => client.request({ op: 'post', channel: '#infra', text: 'by name' });
+      assert.equal((await post()).channel, CHANNEL);
+      replace(mock.channels[0]);
+      mock.channels.push({ id: 'C0NEWINFRA', name: 'infra', member: true });
+      const answer = await post();
+      assert.equal(answer.channel, 'C0NEWINFRA', answer.error);
+      assert.deepEqual(
+        mock.calls('chat.postMessage').map(({ params }) => params.channel),
+        [CHANNEL, CHANNEL, 'C0NEWINFRA'],
+      );
+      assert.equal(mock.calls('conversations.list').length, 2);
+      assert.equal((await post()).channel, 'C0NEWINFRA');
+      assert.equal(mock.calls('conversations.list').length, 2);
+    });
+  }
+
+  test('a post Slack does not answer for 30 seconds fails naming the method and the timeout', async () => {
+    // At this scale 30 seconds is 600 ms.
+    await setUp({ timeScale: '0.02' });
+    const client = await open();
+    hold('chat.postMessage');
+    const answer = await client.request({ op: 'post', channel: CHANNEL, text: 'unanswered' });
+    assert.equal(answer.ok, false);
+    assert.equal(answer.error, 'chat.postMessage got no response within 30 seconds');
+  });
+
+  test('a failed post to an ID it has just looked up is not looked up or posted again', async () => {
+    await setUp();
+    const client = await open();
+    const release = hold('chat.postMessage');
+    const posted = client.request({ op: 'post', channel: 'infra', text: 'by name' });
+    await waitFor(() => mock.calls('chat.postMessage').length === 1, 2000, 'the post');
+    mock.channels[0].archived = true;
+    mock.channels.push({ id: 'C0NEWINFRA', name: 'infra', member: true });
+    mock.holds.delete('chat.postMessage');
+    release();
+    const answer = await posted;
+    assert.equal(answer.ok, false);
+    assert.equal(answer.error, 'is_archived');
+    assert.equal(mock.calls('conversations.list').length, 1);
+    assert.equal(mock.calls('chat.postMessage').length, 1);
   });
 
   test('a client reading slowly across a replacement receives a reply the old hub had written to it', async () => {
@@ -1102,7 +1191,10 @@ describe('the hub', () => {
       await waitFor(() => mock.calls('apps.connections.open').length === 1, 2000, 'the first request');
       mock.holds.delete('apps.connections.open');
       await waitFor(() => mock.sockets.length === 1, 3000, 'a connection');
-      assert.match(hubLog(), /the Socket Mode connection could not be opened: request_failed/);
+      assert.match(
+        hubLog(),
+        /the Socket Mode connection could not be opened: apps\.connections\.open got no response within 30 seconds/,
+      );
     });
 
     test('does not hold up a replacement of the hub, and its replies arrive once', async () => {
@@ -1179,6 +1271,22 @@ describe('the hub', () => {
       await waitFor(async () => (await postToken(client)) === NEW_BOT, 4000, 'a post with the new token');
       assert.equal(mock.sockets.length, 1);
       assert.equal(mock.calls('apps.connections.open').length, 1);
+    });
+
+    test('with a new bot-token forgets the channel names found with the old one', async () => {
+      await setUp();
+      mock.botTokens.add(NEW_BOT);
+      const client = await open();
+      await connected();
+      const byName = () => client.request({ op: 'post', channel: 'infra', text: 'by name' });
+      assert.equal((await byName()).channel, CHANNEL);
+      assert.equal((await byName()).channel, CHANNEL);
+      assert.deepEqual(mock.calls('conversations.list').map(({ token }) => token), [BOT_TOKEN]);
+      writeTokensFile(sandbox, 'fablegate', tokensText(NEW_BOT));
+      await waitFor(async () => (await postToken(client)) === NEW_BOT, 4000, 'a post with the new token');
+      assert.equal((await byName()).channel, CHANNEL);
+      assert.equal((await byName()).channel, CHANNEL);
+      assert.deepEqual(mock.calls('conversations.list').map(({ token }) => token), [BOT_TOKEN, NEW_BOT]);
     });
 
     test('that fails a check is named on stderr and changes nothing, and is read once it is repaired', async () => {

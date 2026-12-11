@@ -24,6 +24,10 @@ const TOKENS_CHECK_MS = 1000;
 const RECONNECT_GRACE_MS = 30000;
 // How many replies a hub remembers having handled, to recognize one that Slack sends again.
 const REMEMBERED_REPLIES = 1000;
+// How long a hub keeps the ID it found for a channel name.
+const CHANNEL_NAME_MS = 10 * 60 * 1000;
+// Slack's errors for a post to a channel ID that no longer belongs to the name it was found for.
+const STALE_CHANNEL = new Set(['channel_not_found', 'is_archived']);
 
 function statAt(path) {
   try {
@@ -56,6 +60,9 @@ function threadKey(channel, ts) {
   return `${channel} ${ts}`;
 }
 
+// The subtypes of a message a human writes: one also sent to the channel, one with a file, and a `/me` message.
+const HUMAN_SUBTYPES = new Set(['thread_broadcast', 'file_share', 'me_message']);
+
 function isHumanReply(event) {
   return (
     event?.type === 'message' &&
@@ -63,7 +70,7 @@ function isHumanReply(event) {
     typeof event.thread_ts === 'string' &&
     typeof event.user === 'string' &&
     event.bot_id === undefined &&
-    (event.subtype === undefined || event.subtype === 'thread_broadcast')
+    (event.subtype === undefined || HUMAN_SUBTYPES.has(event.subtype))
   );
 }
 
@@ -105,7 +112,11 @@ class Hub {
     // While set, the threads held in `orphans` only because a reply arrived in them in the 30 seconds after this hub
     // claimed the path, when its clients may not have subscribed again yet; they are dropped once that time is up.
     this.graceThreads = null;
+    // Channel names found with `channelsToken`, the bot token, each as `{ id, foundAt }`.
     this.channels = new Map();
+    this.channelsToken = null;
+    // The bot token of the tokens the previous hub held its connection with, during a takeover.
+    this.predecessorBotToken = null;
     // The last REMEMBERED_REPLIES replies sent to a client or held, oldest first; a handover passes them on. Slack sends
     // a reply again when its acknowledgement was lost with a dead connection, and once per app while the connections of
     // two apps are open.
@@ -116,6 +127,8 @@ class Hub {
     // its `done`.
     this.predecessor = false;
     this.handingOver = null;
+    // The bot token of the tokens handed to the hub in `handingOver`.
+    this.handedBotToken = null;
     // Gives up this hub's ownership of the socket; null while this hub does not have it.
     this.releaseOwner = null;
     // The stats of this hub's own socket file; its inode number stays its own for as long as this hub listens.
@@ -304,6 +317,7 @@ class Hub {
       if (answer?.op !== 'accepted') return false;
       if (!(await this.takeOwnership())) return false;
       this.predecessor = true;
+      this.predecessorBotToken = answer.tokens?.botToken ?? null;
       this.early = [];
       this.socketMode.start(answer.tokens);
       this.watchTokens();
@@ -340,11 +354,18 @@ class Hub {
     this.scheduleIdleExit();
   }
 
-  // Takes over the previous hub's state: the channel names it resolved, the threads its clients had subscribed to or
-  // it held replies for, those held replies, and which replies it had handled.
+  // Takes over the previous hub's state: the channel names it found, the threads its clients had subscribed to or it
+  // held replies for, those held replies, and which replies it had handled. The previous hub sends only names found with
+  // the bot token it handed over, so they are kept only while this hub has found none with another.
   adopt({ channels, threads, held = [], handled = [] }) {
     for (const reply of handled) this.handled.add(reply);
-    for (const [name, id] of channels) this.channels.set(name, id);
+    const token = this.predecessorBotToken;
+    if (token !== null && (this.channelsToken ?? token) === token) {
+      this.channelsToken = token;
+      for (const [name, id, foundAt] of channels) {
+        if (!(this.channels.get(name)?.foundAt >= foundAt)) this.channels.set(name, { id, foundAt });
+      }
+    }
     for (const key of threads) {
       this.graceThreads?.delete(key);
       if (!this.subscribers.get(key)?.size && !this.orphans.has(key)) this.orphans.set(key, []);
@@ -455,6 +476,7 @@ class Hub {
             answer({ op: 'refused' });
           } else {
             this.handingOver = connection;
+            this.handedBotToken = this.socketMode.held.botToken;
             this.cancelIdleExit();
             this.releaseOwner();
             this.releaseOwner = null;
@@ -500,9 +522,11 @@ class Hub {
   // and stopping Socket Mode: a reply handled in between would be missing from the state, and acknowledged, so Slack
   // would not redeliver it to the successor.
   async handOff(connection) {
+    // Only names found with the bot token the successor was handed, which is the one it adopts them for.
+    const channels = this.channelsToken === this.handedBotToken ? [...this.channels] : [];
     connection.send({
       op: 'state',
-      channels: [...this.channels],
+      channels: channels.map(([name, { id, foundAt }]) => [name, id, foundAt]),
       threads: [...new Set([...this.subscribers.keys(), ...this.orphans.keys()])],
       held: [...this.orphans].filter(([, events]) => events.length > 0),
       handled: [...this.handled],
@@ -552,33 +576,69 @@ class Hub {
     socket.destroy();
   }
 
-  // A name resolves through conversations.list, walking its pages until the name turns up; every name seen is kept
-  // for as long as the hub runs.
+  // Resolves a channel as a route gives it to `{ id, name, kept }`, or to `{ error }`. `name` is the channel name, or
+  // null for an ID, and `kept` says whether the ID is one this hub had kept for the name.
   async resolveChannel(channel) {
     const name = normalizeChannel(channel);
-    if (CHANNEL_ID.test(name)) return { id: name };
-    if (!this.channels.has(name)) {
-      let cursor = '';
-      do {
-        const params = { types: 'public_channel,private_channel', exclude_archived: 'true', limit: '1000' };
-        if (cursor) params.cursor = cursor;
-        const page = await callSlack('conversations.list', this.socketMode.tokens.botToken, params);
-        if (!page.ok) return { error: page.error };
-        for (const found of page.channels ?? []) this.channels.set(found.name, found.id);
-        cursor = page.response_metadata?.next_cursor ?? '';
-      } while (cursor && !this.channels.has(name));
-    }
-    return this.channels.has(name) ? { id: this.channels.get(name) } : { error: 'channel_name_not_found' };
+    if (CHANNEL_ID.test(name)) return { id: name, name: null, kept: false };
+    const kept = this.keptChannel(name);
+    return kept ? { id: kept, name, kept: true } : this.lookUpChannel(name);
   }
 
+  // The ID kept for a name, or undefined when none is kept or it was found CHANNEL_NAME_MS ago or longer. It forgets
+  // every name first when the bot token posts are made with is not the one the names were found with.
+  keptChannel(name) {
+    const { botToken } = this.socketMode.tokens;
+    if (botToken !== this.channelsToken) {
+      this.channels.clear();
+      this.channelsToken = botToken;
+    }
+    const kept = this.channels.get(name);
+    return kept && Date.now() - kept.foundAt < scaled(CHANNEL_NAME_MS) ? kept.id : undefined;
+  }
+
+  // Finds a name through conversations.list, walking its pages until it turns up, and keeps every name seen on them.
+  async lookUpChannel(name) {
+    this.keptChannel(name);
+    this.channels.delete(name);
+    const { botToken } = this.socketMode.tokens;
+    let id;
+    let cursor = '';
+    do {
+      const params = { types: 'public_channel,private_channel', exclude_archived: 'true', limit: '1000' };
+      if (cursor) params.cursor = cursor;
+      const page = await callSlack('conversations.list', botToken, params);
+      if (!page.ok) return { error: page.error };
+      const foundAt = Date.now();
+      for (const found of page.channels ?? []) {
+        if (found.name === name) id = found.id;
+        // Not kept once another request has started on names for a newer bot token during the walk.
+        if (botToken === this.channelsToken) this.channels.set(found.name, { id: found.id, foundAt });
+      }
+      cursor = page.response_metadata?.next_cursor ?? '';
+    } while (cursor && id === undefined);
+    return id === undefined ? { error: 'channel_name_not_found' } : { id, name, kept: false };
+  }
+
+  // Posts to the channel. A post to a kept ID that Slack says is gone or archived is made once more, to the ID the name
+  // has now.
   async post({ channel, text, thread_ts: threadTs }) {
-    const resolved = await this.resolveChannel(channel);
+    let resolved = await this.resolveChannel(channel);
     if (resolved.error) return { ok: false, error: resolved.error };
-    const params = { channel: resolved.id, text };
-    if (threadTs) params.thread_ts = threadTs;
-    const result = await callSlack('chat.postMessage', this.socketMode.tokens.botToken, params);
+    let result = await this.postTo(resolved.id, text, threadTs);
+    if (!result.ok && resolved.kept && STALE_CHANNEL.has(result.error)) {
+      resolved = await this.lookUpChannel(resolved.name);
+      if (resolved.error) return { ok: false, error: resolved.error };
+      result = await this.postTo(resolved.id, text, threadTs);
+    }
     if (!result.ok) return { ok: false, error: result.error };
     return { ok: true, channel: result.channel ?? resolved.id, ts: result.ts };
+  }
+
+  postTo(channel, text, threadTs) {
+    const params = { channel, text };
+    if (threadTs) params.thread_ts = threadTs;
+    return callSlack('chat.postMessage', this.socketMode.tokens.botToken, params);
   }
 
   async subscribe(connection, { channel, ts }) {

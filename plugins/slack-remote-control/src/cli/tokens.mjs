@@ -1,10 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { parseArgs } from 'node:util';
-import { readTokens, writeTokens } from '../lib/config.mjs';
+import { readTokens, tokensPathFor, writeTokens } from '../lib/config.mjs';
 import { Failure } from '../lib/errors.mjs';
 import { print, runMain } from '../lib/main.mjs';
-import { tokensFileFor, WORKSPACE_NAME } from '../lib/paths.mjs';
+import { WORKSPACE_NAME } from '../lib/paths.mjs';
 import { scaled } from '../lib/plugin.mjs';
 import { callSlack } from '../lib/slack-api.mjs';
 
@@ -168,7 +168,7 @@ function serveForm(workspace, path) {
 export function run(args) {
   return runMain(async () => {
     const { workspace, check } = parseArguments(args);
-    const path = tokensFileFor(workspace);
+    const path = tokensPathFor(workspace);
     if (check) {
       const { auth, refusals } = await verify(readTokens(path, { missingStatus: 4 }));
       if (refusals.length > 0) throw new Failure(refusals.join('; '));

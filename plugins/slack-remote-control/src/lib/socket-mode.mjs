@@ -6,8 +6,7 @@ import { callSlack, MALFORMED_TOKEN } from './slack-api.mjs';
 const FIRST_RETRY_MS = 1000;
 const LONGEST_RETRY_MS = 30000;
 const SOCKET_CLOSE_MS = 2000;
-// How long a connection may go without a ping from Slack, or without its `hello`, and a request for one without an
-// answer.
+// How long a connection may go without a ping from Slack, or without its `hello`.
 const SILENCE_MS = 30000;
 // WebSocket has no event for a ping; Node's implementation publishes each one here, with the WebSocket it arrived on.
 const PING_CHANNEL = 'undici:websocket:ping';
@@ -72,8 +71,7 @@ class Link {
   }
 
   async open() {
-    const signal = AbortSignal.timeout(Math.ceil(scaled(SILENCE_MS)));
-    const answer = await callSlack('apps.connections.open', this.tokens.appToken, {}, signal);
+    const answer = await callSlack('apps.connections.open', this.tokens.appToken);
     if (this.#stopped) return;
     if (!answer.ok) {
       this.#fail(answer.error);

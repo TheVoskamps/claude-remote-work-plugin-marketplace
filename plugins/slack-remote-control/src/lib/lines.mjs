@@ -2,7 +2,7 @@ import { connect } from 'node:net';
 
 /**
  * Reads line-delimited JSON from `socket`, calling `onMessage` with each message, and returns a function that sends
- * one. A line that is not JSON destroys the socket.
+ * one. A line that is not a JSON object destroys the socket.
  */
 export function attachLines(socket, onMessage) {
   let buffer = '';
@@ -17,6 +17,9 @@ export function attachLines(socket, onMessage) {
       try {
         message = JSON.parse(line);
       } catch {
+        message = null;
+      }
+      if (message === null || typeof message !== 'object' || Array.isArray(message)) {
         socket.destroy();
         return;
       }

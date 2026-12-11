@@ -24,7 +24,7 @@ export function stateDirectory() {
   return xdgDirectory('XDG_STATE_HOME', join('.local', 'state'));
 }
 
-/** The tokens file `slack-remote-control-tokens` writes for a workspace. */
+/** A workspace's tokens file when `config.yml` names none for it. */
 export function tokensFileFor(workspace) {
   return join(configDirectory(), 'workspaces', `${workspace}.yml`);
 }

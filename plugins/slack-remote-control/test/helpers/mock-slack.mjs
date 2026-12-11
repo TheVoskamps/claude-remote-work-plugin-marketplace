@@ -55,8 +55,8 @@ function decodeFrames(buffer) {
 }
 
 /**
- * Starts the mock. `channels` lists `{ id, name, member }`; `pageSize` is how many channels a conversations.list
- * page holds. The returned object records every Web API request, post, acknowledgement and WebSocket, and has
+ * Starts the mock. `channels` lists `{ id, name, member, archived }`, and stays the mock's `channels`, which a test
+ * may change; `pageSize` is how many channels a conversations.list page holds. The returned object records every Web API request, post, acknowledgement and WebSocket, and has
  * methods to send Socket Mode envelopes and pings. Every WebSocket is pinged every 20 ms until its `silent` is true.
  */
 export async function startMockSlack({
@@ -84,6 +84,10 @@ export async function startMockSlack({
     connectionsOpenCut: false,
     // A promise per Web API method, which each answer to that method waits for after the request is recorded.
     holds: new Map(),
+    // Requests to answer with HTTP status 429, each `{ method, cursor, retryAfter }` and used once: the next request to
+    // `method`, with `cursor` when that is given, gets a `Retry-After` header of `retryAfter` when that is given.
+    rateLimits: [],
+    channels,
     // A promise the answer to each WebSocket close waits for, which keeps the closing connection open until then.
     closeHold: null,
     // How many times the number of open sockets fell to zero after the first one opened.
@@ -108,6 +112,7 @@ export async function startMockSlack({
       if (!mock.botTokens.has(token)) return { ok: false, error: 'invalid_auth' };
       const channel = channels.find((candidate) => candidate.id === params.channel);
       if (!channel) return { ok: false, error: 'channel_not_found' };
+      if (channel.archived) return { ok: false, error: 'is_archived' };
       if (!channel.member) return { ok: false, error: 'not_in_channel' };
       const ts = `${1700000000 + nextTs}.000100`;
       nextTs += 1;
@@ -117,12 +122,13 @@ export async function startMockSlack({
     'conversations.list': (token, params) => {
       if (!mock.botTokens.has(token)) return { ok: false, error: 'invalid_auth' };
       if (params.types !== 'public_channel,private_channel') return { ok: false, error: 'unexpected_types' };
+      const listed = channels.filter(({ archived }) => !archived || params.exclude_archived !== 'true');
       const start = Number(params.cursor || 0);
       const end = start + pageSize;
       return {
         ok: true,
-        channels: channels.slice(start, end).map(({ id, name }) => ({ id, name })),
-        response_metadata: { next_cursor: end < channels.length ? String(end) : '' },
+        channels: listed.slice(start, end).map(({ id, name }) => ({ id, name })),
+        response_metadata: { next_cursor: end < listed.length ? String(end) : '' },
       };
     },
   };
@@ -139,6 +145,16 @@ export async function startMockSlack({
       const params = Object.fromEntries(new URLSearchParams(body));
       mock.requests.push({ method, token, params, at: Date.now() });
       await mock.holds.get(method);
+      const limit = mock.rateLimits.findIndex(
+        (candidate) =>
+          candidate.method === method && (candidate.cursor === undefined || candidate.cursor === (params.cursor ?? '')),
+      );
+      if (limit !== -1) {
+        const [{ retryAfter }] = mock.rateLimits.splice(limit, 1);
+        response.writeHead(429, retryAfter === undefined ? {} : { 'retry-after': String(retryAfter) });
+        response.end();
+        return;
+      }
       if (method === 'apps.connections.open' && mock.connectionsOpenCut) {
         request.socket.destroy();
         return;

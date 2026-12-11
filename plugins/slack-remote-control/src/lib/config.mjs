@@ -2,7 +2,7 @@ import { mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { Failure } from './errors.mjs';
-import { configDirectory, WORKSPACE_NAME } from './paths.mjs';
+import { configDirectory, tokensFileFor, WORKSPACE_NAME } from './paths.mjs';
 import { readYaml, toYaml } from './yq.mjs';
 
 /** The `schema-version` this reader understands in `config.yml` and in a tokens file. */
@@ -60,6 +60,10 @@ function parseRoute(key, entry, workspaces, path) {
     throw new Failure(`route ${key} in ${path} names workspace ${workspace}, which is not under workspaces`);
   }
   if (!('channel' in entry)) throw new Failure(`route ${key} in ${path} has no channel`);
+  // YAML reads an unquoted value such as 2024_01 or 0123 as a number, which turns back into another name.
+  if (entry.channel !== null && typeof entry.channel !== 'string') {
+    throw new Failure(`route ${key} in ${path} has a channel YAML does not read as text; quote the value`);
+  }
   const channel = entry.channel === null ? '' : normalizeChannel(entry.channel);
   if (channel === '') {
     throw new Failure(
@@ -77,6 +81,17 @@ function parseIdleExit(value, path) {
   throw new Failure(`hub-idle-exit ${JSON.stringify(value)} in ${path} is not a whole number of minutes`);
 }
 
+// Whether `path` exists. Throws a Failure naming it when it cannot be looked at.
+function present(path) {
+  try {
+    statSync(path);
+    return true;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw new Failure(`${path} cannot be read: ${error.code}`);
+  }
+}
+
 /**
  * Reads and checks `<config-dir>/config.yml`. Returns its path, the workspaces as a Map from name to
  * `{ tokensPath }`, the routes, and `hubIdleExit` in minutes (0 for never). Throws a Failure naming the file, key
@@ -85,12 +100,7 @@ function parseIdleExit(value, path) {
 export function loadConfig() {
   const directory = configDirectory();
   const path = join(directory, 'config.yml');
-  try {
-    statSync(path);
-  } catch (error) {
-    if (error.code === 'ENOENT') throw new Failure(`there is no config file at ${path}`);
-    throw new Failure(`${path} cannot be read: ${error.code}`);
-  }
+  if (!present(path)) throw new Failure(`there is no config file at ${path}`);
   const data = readVersioned(path);
   const workspaces = new Map();
   for (const [name, entry] of Object.entries(mappingAt(data, 'workspaces', path))) {
@@ -106,6 +116,16 @@ export function loadConfig() {
     parseRoute(key, entry, workspaces, path),
   );
   return { path, workspaces, routes, hubIdleExit: parseIdleExit(data['hub-idle-exit'], path) };
+}
+
+/**
+ * Returns a workspace's tokens file: the path its `tokens` entry in `config.yml` gives, and
+ * `<config-dir>/workspaces/<name>.yml` when `config.yml` is absent or has no entry for the workspace. Throws a Failure
+ * as `loadConfig` does when `config.yml` is present and fails a check.
+ */
+export function tokensPathFor(workspace) {
+  if (!present(join(configDirectory(), 'config.yml'))) return tokensFileFor(workspace);
+  return loadConfig().workspaces.get(workspace)?.tokensPath ?? tokensFileFor(workspace);
 }
 
 function asciiLower(text) {

@@ -54,8 +54,10 @@ bare name; the plugin puts them on `PATH`.
    YAML to add to `config.yml`, filled in, and where that file is:
    `$XDG_CONFIG_HOME/slack-remote-control/config.yml` when
    `XDG_CONFIG_HOME` is set, `~/.config/slack-remote-control/config.yml`
-   otherwise. A new file also needs `schema-version: 1` at the top.
-   Quote a channel name that starts with `#`.
+   otherwise. A new file also needs `schema-version: 1` at the top. In
+   a file that already has `workspaces:` or `routes:`, add each entry
+   under the existing key, never as a second `workspaces:` or `routes:`
+   block. Quote a channel name that starts with `#`.
 
    ```yaml
    workspaces:

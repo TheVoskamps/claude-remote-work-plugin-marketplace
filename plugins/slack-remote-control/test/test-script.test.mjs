@@ -71,6 +71,7 @@ describe('slack-remote-control-test', () => {
     writeTokensFile(sandbox, 'fablegate', tokensText());
     mock.requests.length = 0;
     mock.posts.length = 0;
+    mock.rateLimits.length = 0;
   });
   afterEach(() => destroySandbox(sandbox, ['fablegate']));
   after(() => mock.close());
@@ -118,7 +119,7 @@ describe('slack-remote-control-test', () => {
     }
   });
 
-  test('a channel name, with or without #, is found on any page and asked for once per hub run', async () => {
+  test('a channel name, with or without #, is found on any page and not asked for again within 10 minutes', async () => {
     for (const origin of ['https://github.com/fablegate/other-repo', 'ssh://git@github.com/fablegate/plain-name.git']) {
       const run = startTest(origin);
       const [, channel, ts] = await run.line(/^posted (\S+) (\S+)$/);
@@ -135,10 +136,39 @@ describe('slack-remote-control-test', () => {
     );
   });
 
+  test('a conversations.list walk rate-limited on a later page goes on from that page and finds the name', async () => {
+    mock.rateLimits.push({ method: 'conversations.list', cursor: '2' });
+    const run = startTest('https://github.com/fablegate/other-repo');
+    const [, channel, ts] = await run.line(/^posted (\S+) (\S+)$/);
+    assert.equal(channel, 'C0SESSION1');
+    await mock.sendEvent(reply(channel, ts));
+    const result = await run.done;
+    assert.equal(result.status, 0, result.stderr);
+    const pages = mock.calls('conversations.list');
+    assert.deepEqual(
+      pages.map(({ params }) => params.cursor),
+      [undefined, '2', '2'],
+    );
+    const wait = pages[2].at - pages[1].at;
+    assert.ok(wait >= 990 && wait < 1900, `asked again after ${wait} ms`);
+  });
+
+  for (const subtype of ['file_share', 'me_message']) {
+    test(`a human reply with the subtype ${subtype} ends the test`, async () => {
+      const run = startTest('git@github.com:fablegate/fablegate-infra-repo.git');
+      const [, channel, ts] = await run.line(/^posted (\S+) (\S+)$/);
+      await mock.sendEvent(reply(channel, ts, { subtype }));
+      const result = await run.done;
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, `posted C0ZZZZZZZ ${ts}\nreply-from U0HUMAN01\n`);
+    });
+  }
+
   test('exits 3 when ten minutes pass without a reply', async () => {
+    // At this scale ten minutes is 6 seconds, and the 30 seconds a Web API call may take is 300 ms.
     const run = startTest('git@github.com:fablegate/fablegate-infra-repo', {
       ...sandbox.env,
-      SLACK_REMOTE_CONTROL_TIME_SCALE: '0.0005',
+      SLACK_REMOTE_CONTROL_TIME_SCALE: '0.01',
     });
     const result = await run.done;
     assert.equal(result.status, 3);

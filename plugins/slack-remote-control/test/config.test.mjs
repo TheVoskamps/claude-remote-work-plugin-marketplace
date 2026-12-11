@@ -140,6 +140,21 @@ ${WORKSPACES}routes:
       () =>
         `route org:github.com/fablegate in ${configPath} has an empty channel; an unquoted # starts a YAML comment, so quote a name that starts with #`,
     ],
+    ...['2024_01', '0123', 'true'].map((value) => [
+      `an unquoted channel ${value}, which YAML does not read as text,`,
+      `schema-version: 1\n${WORKSPACES}routes:\n  org:github.com/fablegate:\n    workspace: fablegate\n    channel: ${value}\n`,
+      () => `route org:github.com/fablegate in ${configPath} has a channel YAML does not read as text; quote the value`,
+    ]),
+    [
+      'a key that appears twice in the top-level mapping',
+      `schema-version: 1\n${WORKSPACES}${WORKSPACES}`,
+      () => `${configPath} has the key workspaces twice in one mapping`,
+    ],
+    [
+      'a key that appears twice in a nested mapping',
+      `schema-version: 1\n${WORKSPACES}routes:\n  org:github.com/fablegate:\n    workspace: fablegate\n    channel: general\n    channel: other\n`,
+      () => `${configPath} has the key channel twice in one mapping`,
+    ],
     [
       'a workspace key that is not lowercase letters, digits and hyphens',
       'schema-version: 1\nworkspaces:\n  Fable_Gate:\n    tokens: workspaces/x.yml\n',
@@ -186,5 +201,31 @@ ${WORKSPACES}routes:
     fails(() => readTokens(path), `${path} has no schema-version`);
     writeTokensFile(sandbox, 'fablegate', 'schema-version: 1\nbot-token: xoxb-1\n');
     fails(() => readTokens(path), `${path} has no app-token`);
+    writeTokensFile(sandbox, 'fablegate', 'schema-version: 1\nbot-token: xoxb-1\napp-token: xapp-2\nbot-token: xoxb-3\n');
+    fails(() => readTokens(path), `${path} has the key bot-token twice in one mapping`);
+  });
+
+  test('a key repeated in different mappings, or a value repeated, is no failure', () => {
+    writeConfig(
+      sandbox,
+      `schema-version: 1
+workspaces:
+  fablegate:
+    tokens: workspaces/fablegate.yml
+  acme:
+    tokens: workspaces/fablegate.yml
+routes:
+  org:github.com/fablegate:
+    workspace: fablegate
+    channel: 'say "channel", then {'
+  org:github.com/acme:
+    workspace: acme
+    channel: general
+`,
+    );
+    assert.deepEqual(
+      loadConfig().routes.map(({ channel }) => channel),
+      ['say "channel", then {', 'general'],
+    );
   });
 });
