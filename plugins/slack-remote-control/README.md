@@ -104,6 +104,10 @@ routes:
 - `hub-idle-exit` is optional.
 - `thread-prefix` is optional, and nothing reads it in this version.
 - A key the plugin does not know is ignored.
+- A key that appears twice in one mapping is a failure naming the file
+  and the key, since YAML would keep only the last one. A second
+  `workspaces:` or `routes:` block is such a key: add each new entry
+  under the block the file already has.
 
 ### Route keys
 
@@ -127,14 +131,25 @@ A name may carry one leading `#`, but quote it: an unquoted `#` starts a
 YAML comment and leaves the channel empty. `general` and `'#general'`
 name the same channel.
 
+Quote a name YAML would read as anything other than text, such as
+`2024_01`, `0123` or `true`. Unquoted, YAML turns it into a number or a
+boolean, which names another channel, so the plugin refuses it with a
+line saying to quote the value.
+
+The hub keeps the ID it finds for a name for at most 10 minutes, and
+forgets every name when it starts posting with a new bot token. When a
+post to a kept ID fails because Slack says the channel is gone or
+archived, the hub looks the name up again and posts once more to the ID
+it then finds. Within those 10 minutes, a route by name can still post
+to a channel that has since been renamed.
+
 Invite the app to the channel before routing to it. The app posts only
 in a channel it is a member of, so the test message to any other
 channel fails with a line saying to invite the app.
 
 ### Tokens files
 
-`<config-dir>/workspaces/<name>.yml` holds the tokens of your app in one
-workspace:
+A tokens file holds the tokens of your app in one workspace:
 
 ```yaml
 schema-version: 1
@@ -142,8 +157,15 @@ bot-token: xoxb-...
 app-token: xapp-...
 ```
 
-`slack-remote-control-tokens` writes it, with mode 0600. A tokens file
-that group or others can read is refused.
+A workspace's tokens file is the one its `tokens` entry in `config.yml`
+names. When `config.yml` is absent, or has no entry under `workspaces`
+for the name, it is `<config-dir>/workspaces/<name>.yml`.
+
+`slack-remote-control-tokens` writes that file, with mode 0600, and
+with `--check` reads it. It reads `config.yml` to find the path, so a
+`config.yml` that fails a check fails the script too. A tokens file
+that group or others can read is refused, and so is one with a key
+repeated in one mapping.
 
 ## Replace stored tokens
 
@@ -192,6 +214,15 @@ the programs that subscribed to that thread. Every other program of the
 plugin posts and receives through it, so several sessions share one
 connection. The exception is `slack-remote-control-tokens`, which
 checks tokens with Slack directly.
+
+A reply is human when a person wrote it, one that carries a file and a
+`/me` message included. A bot's message is not passed on.
+
+A request to Slack that gets no response within 30 seconds fails, with
+an error naming the method and the timeout. A request Slack rate-limits
+is made again after the wait Slack asks for, or 1 second when it names
+none, and a channel lookup that is rate-limited continues from the page
+it had reached.
 
 One hub runs per workspace, per user, per machine. Nobody starts it by
 hand: a program that finds no hub starts one, detached, and programs
@@ -269,10 +300,15 @@ newer plugin's files, to take over, so updating the plugin needs no
 restart by hand.
 
 While the old hub has a Slack connection, the new hub opens its own
-before the old hub closes that one. The new hub takes over the channel
-names the old hub had looked up, its subscribed threads and the replies
-it was holding, so a reply made during the change still reaches the
-program subscribed to its thread.
+before the old hub closes that one. The new hub takes over the old
+hub's subscribed threads and the replies it was holding, so a reply
+made during the change still reaches the program subscribed to its
+thread.
+
+It takes over the channel names the old hub had looked up only when
+they were found with the bot token the old hub hands over. Each such
+name is still kept for at most 10 minutes from when the old hub found
+it.
 
 It also takes over the tokens the old hub was connected with, and the
 record of the replies the old hub had most recently passed on or held.
