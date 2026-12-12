@@ -117,7 +117,7 @@ class Hub {
     // While set, the threads held in `orphans` only because a reply arrived in them in the 30 seconds after this hub
     // claimed the path, when its clients may not have subscribed again yet; they are dropped once that time is up.
     this.graceThreads = null;
-    // Channel names found with `channelsToken`, the bot token, each as `{ id, foundAt }`.
+    // Channel names found with `channelsToken`, the bot token, in lower case, each to `{ id, foundAt }`.
     this.channels = new Map();
     this.channelsToken = null;
     // The bot token of the tokens the previous hub held its connection with, during a takeover.
