@@ -7,6 +7,30 @@ const DEFAULT_RETRY_AFTER_SECONDS = 1;
 /** The error `callSlack` resolves to, with no request made, for a token holding a character no Slack token has. */
 export const MALFORMED_TOKEN = 'malformed_token';
 
+// The errors that say a token will not do, as opposed to those that can pass by themselves, such as the network's.
+const REFUSALS = new Set([
+  MALFORMED_TOKEN,
+  'access_denied',
+  'account_inactive',
+  'enterprise_is_restricted',
+  'forbidden_team',
+  'invalid_auth',
+  'missing_scope',
+  'no_permission',
+  'not_allowed_token_type',
+  'not_authed',
+  'team_access_not_granted',
+  'team_disabled',
+  'token_expired',
+  'token_revoked',
+  'user_removed_from_team',
+]);
+
+/** Whether `error`, from `callSlack`, says that Slack refuses the token rather than that the call failed otherwise. */
+export function isRefusal(error) {
+  return REFUSALS.has(error);
+}
+
 function methodUrl(method) {
   const base = process.env.SLACK_REMOTE_CONTROL_API_URL || DEFAULT_API_URL;
   return new URL(method, base.endsWith('/') ? base : `${base}/`);

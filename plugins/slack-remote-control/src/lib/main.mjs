@@ -14,12 +14,13 @@ async function exit(status) {
 }
 
 /**
- * Runs a program's `main` after the yq check and exits: with 0 when `main` resolves, and otherwise with the error's
- * `status` (1 when it has none) after writing its `failureLine` to stderr.
+ * Runs a program's `main` after the yq check, unless `yq` is false for a program that reads and writes no YAML, and
+ * exits: with 0 when `main` resolves, and otherwise with the error's `status` (1 when it has none) after writing its
+ * `failureLine` to stderr.
  */
-export async function runMain(main) {
+export async function runMain(main, { yq = true } = {}) {
   try {
-    checkYq();
+    if (yq) checkYq();
     await main();
   } catch (error) {
     const status = error?.status ?? 1;

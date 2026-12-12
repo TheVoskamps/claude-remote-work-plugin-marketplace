@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { linkSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { tryOwnSocket } from '../src/lib/claim-lock.mjs';
+import { claimLockHeld, tryOwnSocket } from '../src/lib/claim-lock.mjs';
 import { messageQueue, tryConnect } from '../src/lib/lines.mjs';
 import { startMockSlack } from './helpers/mock-slack.mjs';
 import {
@@ -749,6 +749,69 @@ describe('the hub', () => {
     sandbox.hubPids.add(run.child.pid);
     return run;
   }
+
+  test('a client whose hub exits 0 for another owner of the socket starts a hub again once that owner has gone', async () => {
+    await setUp();
+    const path = socketFile();
+    const stale = createServer();
+    const bound = join(dirname(path), '.stale');
+    await new Promise((resolve) => stale.listen(bound, resolve));
+    linkSync(bound, path);
+    unlinkSync(bound);
+    await new Promise((resolve) => stale.close(resolve));
+    // This process owns the socket, as a hub whose connection queue is full does, so the hub the client starts exits 0.
+    const releaseOwner = tryOwnSocket(path);
+    const opened = open();
+    try {
+      await waitFor(() => claimLockHeld(path), 5000, 'the started hub to claim the path');
+      await waitFor(() => !claimLockHeld(path), 5000, 'the started hub to give up');
+    } finally {
+      releaseOwner();
+    }
+    const client = await opened;
+    assert.equal((await askHub(sandbox, 'fablegate')).pid, client.hub.pid);
+  });
+
+  test('a client fails naming the socket path when something other than a hub answers there', async () => {
+    await setUp();
+    const path = socketFile();
+    const sockets = [];
+    const other = createServer((socket) => {
+      sockets.push(socket);
+      const queue = messageQueue(socket);
+      queue.next().then((hello) => hello && queue.send({ id: hello.id, ok: true }));
+    });
+    await new Promise((resolve) => other.listen(path, resolve));
+    try {
+      await assert.rejects(open(), { message: `something other than a hub answers on ${path}` });
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => other.close(resolve));
+    }
+  });
+
+  test('posts to a channel the route names in another letter case than Slack does', async () => {
+    await setUp();
+    const client = await open();
+    for (const channel of ['Infra', '#INFRA']) {
+      const answer = await client.request({ op: 'post', channel, text: 'by name' });
+      assert.equal(answer.channel, CHANNEL, answer.error);
+    }
+    assert.equal(mock.calls('conversations.list').length, 1);
+  });
+
+  test('names an error of its listening socket on stderr and goes on serving', async () => {
+    await setUp();
+    const failing = new URL('./helpers/server-error.mjs', import.meta.url).href;
+    const hub = start(join(PLUGIN_ROOT, 'src', 'hub.mjs'), ['fablegate'], {
+      env: { ...sandbox.env, NODE_OPTIONS: `--import=${failing}` },
+      cwd: sandbox.root,
+    });
+    sandbox.hubPids.add(hub.child.pid);
+    await waitFor(() => hub.stderr !== '', 5000, 'a line on the hub stderr');
+    assert.equal(hub.stderr, "slack-remote-control: the hub's socket failed: an injected accept failure\n");
+    assert.equal((await askHub(sandbox, 'fablegate'))?.pid, hub.child.pid);
+  });
 
   test('a hub whose handover is refused holds no Socket Mode connection, and takes over once accepted', async () => {
     await setUp();

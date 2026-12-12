@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Database } from 'node:sqlite';
@@ -94,5 +94,31 @@ describe('the claim lock', () => {
       assert.equal(claimLockHeld(path), true);
     });
     assert.equal(claimLockHeld(path), false);
+  });
+
+  test('a later attempt to show the lock held that fails other than on a process asking is named on stderr', async () => {
+    const shown = `${path}.claimed.db`;
+    await withClaimLock(path, async () => {});
+    // The first attempt finds a process asking; a directory in the file's place then fails every later one.
+    const asking = new Database(shown, { readOnly: true });
+    asking.exec('BEGIN; SELECT count(*) FROM sqlite_schema');
+    const written = [];
+    const write = process.stderr.write;
+    process.stderr.write = (text) => written.push(String(text)) > 0;
+    try {
+      const result = await withClaimLock(path, async () => {
+        asking.close();
+        rmSync(shown);
+        mkdirSync(shown);
+        await sleep(300);
+        return 'claimed';
+      });
+      assert.equal(result, 'claimed');
+    } finally {
+      process.stderr.write = write;
+    }
+    const expected = `slack-remote-control: could not show that the claim lock of ${path} is held: `;
+    assert.equal(written.length, 1, written.join(''));
+    assert.ok(written[0].startsWith(expected) && written[0].endsWith('\n'), written[0]);
   });
 });

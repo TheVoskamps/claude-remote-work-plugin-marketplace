@@ -1,5 +1,6 @@
 import { unlinkSync } from 'node:fs';
 import { Database } from 'node:sqlite';
+import { failureLine } from './errors.mjs';
 import { sleep } from './plugin.mjs';
 
 const CLAIM_RETRY_MS = 100;
@@ -47,11 +48,18 @@ function tryLock(file) {
 }
 
 // Shows `claimLockHeld` that this process holds the claim lock, until the returned function is called. A process that
-// is asking at this moment puts that off to a later attempt, and never holds up the caller.
+// is asking at this moment puts that off to a later attempt, and never holds up the caller. A later attempt that fails
+// for another reason is named on stderr and ends the attempts, leaving the claim lock held but not shown.
 function showHeld(path) {
   let release = tryLock(shownFile(path));
   const retry = setInterval(() => {
-    release ??= tryLock(shownFile(path));
+    try {
+      release ??= tryLock(shownFile(path));
+    } catch (error) {
+      clearInterval(retry);
+      process.stderr.write(failureLine(`could not show that the claim lock of ${path} is held: ${error.message}`));
+      return;
+    }
     if (release) clearInterval(retry);
   }, CLAIM_RETRY_MS);
   return () => {

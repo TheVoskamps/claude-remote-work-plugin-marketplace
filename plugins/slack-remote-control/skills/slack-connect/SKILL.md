@@ -28,9 +28,11 @@ bare name; the plugin puts them on `PATH`.
 
    - Exit 0: say the stored tokens are reused, and go to step 5.
    - Exit 4: no tokens are stored; go to step 2.
-   - Any other failure: relay it, say that running
+   - A failure whose line says `Slack refused the bot token` or
+     `Slack refused the app-level token`: relay it, say that running
      `slack-remote-control-tokens --workspace=<name>` replaces the stored
      tokens, and stop.
+   - Any other failure: relay it and stop.
 
 2. Run `slack-remote-control-app-link` and send the person to the link it
    prints to create the app in that workspace.
@@ -54,18 +56,23 @@ bare name; the plugin puts them on `PATH`.
    YAML to add to `config.yml`, filled in, and where that file is:
    `$XDG_CONFIG_HOME/slack-remote-control/config.yml` when
    `XDG_CONFIG_HOME` is set, `~/.config/slack-remote-control/config.yml`
-   otherwise. A new file also needs `schema-version: 1` at the top. In
-   a file that already has `workspaces:` or `routes:`, add each entry
-   under the existing key, never as a second `workspaces:` or `routes:`
-   block. Write the channel in single quotes, doubling any `'` inside
-   it, so YAML reads it as the string the person gave — unquoted, a
-   name such as `#general`, `2024_01`, `0123` or `true` loads as
-   something else.
+   otherwise. Read that file, when it exists, to see whether it has an
+   entry for `<name>` under `workspaces:`, and show the `workspaces`
+   entry only when it has none, since a key that appears twice fails the
+   file. A new file also needs `schema-version: 1` at the top. In a file
+   that already has `workspaces:` or `routes:`, add each entry under the
+   existing key, never as a second `workspaces:` or `routes:` block. Write
+   the channel in single quotes, doubling any `'` inside it, so YAML reads
+   it as the string the person gave — unquoted, a name such as
+   `#general`, `2024_01`, `0123` or `true` loads as something else.
 
    ```yaml
    workspaces:
      <name>:
        tokens: workspaces/<name>.yml
+   ```
+
+   ```yaml
    routes:
      <route key>:
        workspace: <name>

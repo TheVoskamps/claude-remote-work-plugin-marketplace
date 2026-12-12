@@ -83,7 +83,8 @@ export async function startMockSlack({
     connectionsOpenBodies: [],
     // While true, each apps.connections.open request has its connection cut without an answer.
     connectionsOpenCut: false,
-    // A promise per Web API method, which each answer to that method waits for after the request is recorded.
+    // A promise per Web API method, which each answer to that method waits for after the request is recorded, or a
+    // function of the request's token that returns the promise for it.
     holds: new Map(),
     // Requests to answer with HTTP status 429, each `{ method, cursor, retryAfter }` and used once: the next request to
     // `method`, with `cursor` when that is given, gets a `Retry-After` header of `retryAfter` when that is given.
@@ -145,7 +146,8 @@ export async function startMockSlack({
       const token = (request.headers.authorization ?? '').replace(/^Bearer /, '');
       const params = Object.fromEntries(new URLSearchParams(body));
       mock.requests.push({ method, token, params, at: Date.now() });
-      await mock.holds.get(method);
+      const hold = mock.holds.get(method);
+      await (typeof hold === 'function' ? hold(token) : hold);
       const limit = mock.rateLimits.findIndex(
         (candidate) =>
           candidate.method === method && (candidate.cursor === undefined || candidate.cursor === (params.cursor ?? '')),

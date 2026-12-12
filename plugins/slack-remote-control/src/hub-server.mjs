@@ -56,6 +56,11 @@ function tokensFileAt(path) {
   }
 }
 
+// The text with A to Z in lower case and every other character as it is.
+function asciiLowerCase(text) {
+  return String(text).replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
 function threadKey(channel, ts) {
   return `${channel} ${ts}`;
 }
@@ -151,14 +156,21 @@ class Hub {
   }
 
   // Listens on a temporary socket beside the socket path, then claims the path for it. Rejects when the listen fails
-  // or the claim throws.
+  // or the claim throws. An error of the listening socket afterwards, such as a connection it could not accept, is
+  // named on stderr, and the hub goes on listening.
   async start() {
     ensureHubDirectory();
     // A name no longer than the socket's own, which is at least `?.sock`, so it binds wherever that one does.
     const temporary = join(dirname(this.path), `.${randomBytes(3).toString('hex').slice(0, 5)}`);
     await new Promise((resolve, reject) => {
       this.server.once('error', reject);
-      this.server.listen(temporary, resolve);
+      this.server.listen(temporary, () => {
+        this.server.off('error', reject);
+        this.server.on('error', (error) => {
+          process.stderr.write(failureLine(`the hub's socket failed: ${error.message}`));
+        });
+        resolve();
+      });
     });
     this.socketFile = statAt(temporary);
     await this.claim(temporary);
@@ -576,11 +588,13 @@ class Hub {
     socket.destroy();
   }
 
-  // Resolves a channel as a route gives it to `{ id, name, kept }`, or to `{ error }`. `name` is the channel name, or
-  // null for an ID, and `kept` says whether the ID is one this hub had kept for the name.
+  // Resolves a channel as a route gives it to `{ id, name, kept }`, or to `{ error }`. `name` is the channel name with
+  // its ASCII letters in lower case, or null for an ID, and `kept` says whether the ID is one this hub had kept for the
+  // name.
   async resolveChannel(channel) {
-    const name = normalizeChannel(channel);
-    if (CHANNEL_ID.test(name)) return { id: name, name: null, kept: false };
+    const given = normalizeChannel(channel);
+    if (CHANNEL_ID.test(given)) return { id: given, name: null, kept: false };
+    const name = asciiLowerCase(given);
     const kept = this.keptChannel(name);
     return kept ? { id: kept, name, kept: true } : this.lookUpChannel(name);
   }
@@ -597,7 +611,8 @@ class Hub {
     return kept && Date.now() - kept.foundAt < scaled(CHANNEL_NAME_MS) ? kept.id : undefined;
   }
 
-  // Finds a name through conversations.list, walking its pages until it turns up, and keeps every name seen on them.
+  // Finds a name, given in lower case, through conversations.list, walking its pages until a channel whose name matches
+  // it ignoring ASCII case turns up, and keeps every name seen on them, in lower case.
   async lookUpChannel(name) {
     // Forgets every name when the bot token has changed, and this name's kept ID, which a walk that fails or does not
     // find the name must not leave in place.
@@ -613,9 +628,10 @@ class Hub {
       if (!page.ok) return { error: page.error };
       const foundAt = Date.now();
       for (const found of page.channels ?? []) {
-        if (found.name === name) id = found.id;
+        const foundName = asciiLowerCase(found.name);
+        if (foundName === name) id = found.id;
         // Not kept once another request has started on names for a newer bot token during the walk.
-        if (botToken === this.channelsToken) this.channels.set(found.name, { id: found.id, foundAt });
+        if (botToken === this.channelsToken) this.channels.set(foundName, { id: found.id, foundAt });
       }
       cursor = page.response_metadata?.next_cursor ?? '';
     } while (cursor && id === undefined);

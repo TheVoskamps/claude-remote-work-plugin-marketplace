@@ -1,7 +1,7 @@
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { failureLine } from './errors.mjs';
 import { scaled, timeout } from './plugin.mjs';
-import { callSlack, MALFORMED_TOKEN } from './slack-api.mjs';
+import { callSlack, isRefusal } from './slack-api.mjs';
 
 const FIRST_RETRY_MS = 1000;
 const LONGEST_RETRY_MS = 30000;
@@ -10,25 +10,6 @@ const SOCKET_CLOSE_MS = 2000;
 const SILENCE_MS = 30000;
 // WebSocket has no event for a ping; Node's implementation publishes each one here, with the WebSocket it arrived on.
 const PING_CHANNEL = 'undici:websocket:ping';
-
-// The errors of apps.connections.open that say the token will not do, as opposed to those that can pass by themselves.
-const REFUSALS = new Set([
-  MALFORMED_TOKEN,
-  'access_denied',
-  'account_inactive',
-  'enterprise_is_restricted',
-  'forbidden_team',
-  'invalid_auth',
-  'missing_scope',
-  'no_permission',
-  'not_allowed_token_type',
-  'not_authed',
-  'team_access_not_granted',
-  'team_disabled',
-  'token_expired',
-  'token_revoked',
-  'user_removed_from_team',
-]);
 
 /** The text of a failure caused by Slack refusing the app-level token with `error`. */
 export function refusalText(error) {
@@ -92,7 +73,7 @@ class Link {
   }
 
   #fail(error) {
-    const refused = REFUSALS.has(error);
+    const refused = isRefusal(error);
     // An error that can pass by itself leaves `refusal`, since it does not say that Slack accepts the token.
     if (refused) this.refusal = error;
     this.latestRefusal = refused ? error : null;

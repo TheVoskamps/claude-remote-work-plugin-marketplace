@@ -195,6 +195,66 @@ describe('slack-remote-control-tokens', () => {
     assert.equal(readWithStat(tokensPath).text, tokensText());
   });
 
+  // Runs in this process, with process.exit stubbed, since the script exits at once after the first Save and would
+  // otherwise end before a later Save is answered.
+  test('a Save Slack passes after another Save has stored the tokens writes nothing', async () => {
+    const second = { bot: 'xoxb-second-bot-token-0123456789', app: 'xapp-second-app-token-9876543210' };
+    mock.botTokens.add(second.bot);
+    mock.appTokens.add(second.app);
+    let releaseSecond;
+    const secondHeld = new Promise((resolve) => {
+      releaseSecond = resolve;
+    });
+    mock.holds.set('auth.test', (token) => (token === second.bot ? secondHeld : undefined));
+    const keys = ['HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'SLACK_REMOTE_CONTROL_API_URL'];
+    const savedEnv = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+    const { exit, stdout } = process;
+    const write = stdout.write;
+    const printed = [];
+    let exited;
+    const exitedWith = new Promise((resolve) => {
+      exited = resolve;
+    });
+    try {
+      for (const key of keys) process.env[key] = sandbox.env[key];
+      process.exit = exited;
+      // The script's own lines are kept from the test runner, which reads this process's stdout.
+      stdout.write = (text, ...rest) => {
+        if (typeof text === 'string' && /^(form|workspace|team|bot-user) /.test(text)) {
+          printed.push(text);
+          return true;
+        }
+        return write.call(stdout, text, ...rest);
+      };
+      const { run } = await import('../src/cli/tokens.mjs');
+      run(['--workspace=fablegate']);
+      const url = (await waitFor(() => printed.join('').match(/^form (\S+)$/m), 5000, 'the form'))[1];
+      const late = save(url, second.bot, second.app).then(
+        (response) => response.text(),
+        () => '',
+      );
+      await waitFor(() => mock.calls('auth.test').length === 1, 2000, 'the late Save to be checked');
+      assert.match(await (await save(url, BOT_TOKEN, APP_TOKEN)).text(), /are stored/);
+      assert.equal(await exitedWith, 0);
+      releaseSecond();
+      assert.doesNotMatch(await late, /are stored/);
+      // Gives the late Save's answer from Slack time to arrive and be handled.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.equal(readWithStat(tokensPath).text, tokensText());
+    } finally {
+      process.exit = exit;
+      stdout.write = write;
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      mock.holds.delete('auth.test');
+      releaseSecond();
+      mock.botTokens.delete(second.bot);
+      mock.appTokens.delete(second.app);
+    }
+  });
+
   test('exits 3 when an hour passes without a successful Save', async () => {
     const { run } = await startForm({ ...sandbox.env, SLACK_REMOTE_CONTROL_TIME_SCALE: '0.0005' });
     const result = await run.done;
@@ -259,7 +319,7 @@ describe('slack-remote-control-tokens', () => {
       assertNoToken(result.stderr);
     });
 
-    test('exits 1 naming the method and the timeout when Slack does not answer a check for 30 seconds', async () => {
+    test('exits 1 saying a check Slack does not answer for 30 seconds could not be made, naming the method', async () => {
       writeTokensFile(sandbox, 'fablegate', tokensText());
       let release;
       mock.holds.set(
@@ -278,7 +338,7 @@ describe('slack-remote-control-tokens', () => {
         assert.equal(result.stdout, '');
         assert.equal(
           result.stderr,
-          'slack-remote-control: Slack refused the bot token: auth.test got no response within 30 seconds\n',
+          'slack-remote-control: the bot token could not be checked with Slack: auth.test got no response within 30 seconds\n',
         );
       } finally {
         mock.holds.delete('auth.test');

@@ -89,14 +89,17 @@ describe('runtime checks', () => {
     ['another yq', 'echo "yq 3.4.1"', 'the yq on PATH is not mikefarah yq'],
     ['mikefarah yq 3', 'echo "yq version 3.4.1"', 'yq 3.4.1 is too old'],
   ]) {
-    test(`a yq that is ${label} is reported naming yq and the minimum`, async () => {
+    test(`a yq that is ${label} is reported naming yq and the minimum, and app-link prints its link`, async () => {
       const bin = join(sandbox.root, `yq-${label.replace(/\s/g, '-')}`);
       mkdirSync(bin);
       if (script) {
         writeFileSync(join(bin, 'yq'), `#!/bin/sh\n${script}\n`);
         chmodSync(join(bin, 'yq'), 0o755);
       }
-      for (const result of await runEach(PLUGIN_ROOT, { ...sandbox.env, PATH: bin })) {
+      const [appLink, ...readers] = await runEach(PLUGIN_ROOT, { ...sandbox.env, PATH: bin });
+      assert.equal(appLink.status, 0, appLink.stderr);
+      assert.match(appLink.stdout, /^https:\/\/api\.slack\.com\/apps\?new_app=1&manifest_yaml=\S+\n$/);
+      for (const result of readers) {
         assert.equal(result.status, 1);
         assert.equal(result.stderr, `slack-remote-control: ${reason}; mikefarah yq 4 or later is required\n`);
       }

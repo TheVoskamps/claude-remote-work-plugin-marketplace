@@ -6,7 +6,7 @@ import { Failure } from '../lib/errors.mjs';
 import { print, runMain } from '../lib/main.mjs';
 import { WORKSPACE_NAME } from '../lib/paths.mjs';
 import { scaled } from '../lib/plugin.mjs';
-import { callSlack } from '../lib/slack-api.mjs';
+import { callSlack, isRefusal } from '../lib/slack-api.mjs';
 
 const FORM_TIMEOUT_MS = 60 * 60 * 1000;
 const BODY_LIMIT_BYTES = 64 * 1024;
@@ -27,16 +27,22 @@ function parseArguments(args) {
   return values;
 }
 
-// Checks both tokens with Slack and returns auth.test's answer and one sentence per token Slack refused.
+// The sentence for a token whose check failed with `error`: that Slack refused it, or that it could not be checked.
+function checkFailure(token, error) {
+  if (isRefusal(error)) return `Slack refused the ${token}: ${error}`;
+  return `the ${token} could not be checked with Slack: ${error}`;
+}
+
+// Checks both tokens with Slack and returns auth.test's answer and one sentence per token whose check failed.
 async function verify({ botToken, appToken }) {
   const [auth, connection] = await Promise.all([
     callSlack('auth.test', botToken),
     callSlack('apps.connections.open', appToken),
   ]);
-  const refusals = [];
-  if (!auth.ok) refusals.push(`Slack refused the bot token: ${auth.error}`);
-  if (!connection.ok) refusals.push(`Slack refused the app-level token: ${connection.error}`);
-  return { auth, refusals };
+  const failures = [];
+  if (!auth.ok) failures.push(checkFailure('bot token', auth.error));
+  if (!connection.ok) failures.push(checkFailure('app-level token', connection.error));
+  return { auth, failures };
 }
 
 function printIdentity(workspace, auth) {
@@ -100,12 +106,16 @@ function readBody(request) {
 }
 
 // Serves the form on 127.0.0.1 at a random path until a Save passes both checks, then writes the tokens file and
-// resolves to auth.test's answer. Rejects with status 3 after an hour without one.
+// resolves to auth.test's answer. Rejects with status 3 after an hour without one. Only the first Save to pass writes
+// the file: one that passes after it, or after the hour, writes nothing.
 function serveForm(workspace, path) {
   const secret = randomBytes(16).toString('hex');
   return new Promise((resolve, reject) => {
     const server = createServer();
+    // True once a Save has written the tokens file or the form has stopped.
+    let ended = false;
     const stop = () => {
+      ended = true;
       clearTimeout(timer);
       server.close();
       server.closeAllConnections();
@@ -122,12 +132,18 @@ function serveForm(workspace, path) {
         send(response, 400, formPage(workspace, ['Enter both tokens.']));
         return;
       }
-      const { auth, refusals } = await verify(tokens);
-      if (refusals.length > 0) {
-        send(response, 200, formPage(workspace, refusals));
+      const { auth, failures } = await verify(tokens);
+      if (failures.length > 0) {
+        send(response, 200, formPage(workspace, failures));
+        return;
+      }
+      if (ended) {
+        const notStored = '<p>This form has stopped taking tokens, so these were not stored.</p>';
+        send(response, 409, page('Tokens not stored', notStored));
         return;
       }
       writeTokens(path, tokens);
+      ended = true;
       const finish = () => {
         stop();
         resolve(auth);
@@ -170,8 +186,8 @@ export function run(args) {
     const { workspace, check } = parseArguments(args);
     const path = tokensPathFor(workspace);
     if (check) {
-      const { auth, refusals } = await verify(readTokens(path, { missingStatus: 4 }));
-      if (refusals.length > 0) throw new Failure(refusals.join('; '));
+      const { auth, failures } = await verify(readTokens(path, { missingStatus: 4 }));
+      if (failures.length > 0) throw new Failure(failures.join('; '));
       printIdentity(workspace, auth);
       return;
     }

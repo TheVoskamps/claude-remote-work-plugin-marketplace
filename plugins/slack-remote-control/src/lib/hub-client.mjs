@@ -100,6 +100,10 @@ export class HubClient extends EventEmitter {
         // is sent on it.
         const answer = await this.#greet(socket, checkWait);
         const hub = socket.destroyed ? null : answer;
+        if (hub && typeof hub.version !== 'string') {
+          socket.destroy();
+          throw new Failure(`something other than a hub answers on ${this.#path}`);
+        }
         if (hub && compareVersions(this.#version, hub.version) <= 0) {
           this.#adopted = socket;
           this.hub = { version: hub.version, pid: hub.pid };
@@ -111,7 +115,9 @@ export class HubClient extends EventEmitter {
           started = startHub(this.#workspace);
           deadline = Date.now() + REPLACE_TIMEOUT_MS;
         }
-      } else if (!started) {
+      } else if (!started || (started.exited && started.status === 0)) {
+        // A hub this client started that exited 0 left the path to another hub, which may have gone since. One that
+        // exited with another status is the failure `checkWait` throws.
         started = startHub(this.#workspace);
       }
       checkWait();
