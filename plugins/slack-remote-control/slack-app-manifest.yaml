@@ -1,0 +1,11 @@
+display_information:
+  name: Claude Code
+features:
+  bot_user:
+    display_name: Claude Code
+oauth_config:
+  scopes:
+    bot:
+      - chat:write
+settings:
+  socket_mode_enabled: true

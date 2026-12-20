@@ -1,0 +1,244 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+var (
+	// errNoHub means that nothing listens on the socket.
+	errNoHub = errors.New("no hub is running")
+	// errNotTaken means that a hub went away before it took the request.
+	errNotTaken = errors.New("the hub went away before it took the request")
+)
+
+// hubClient sends requests to the hub on the state directory's socket.
+type hubClient struct {
+	dir     string
+	starter string // tells a hub this client started that it did
+	http    *http.Client
+}
+
+func newHubClient(dir string) *hubClient {
+	socket := filepath.Join(dir, socketFileName)
+	return &hubClient{
+		dir:     dir,
+		starter: rand.Text(),
+		http: &http.Client{Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return new(net.Dialer).DialContext(ctx, "unix", socket)
+			},
+			DisableKeepAlives: true,
+			// The body waits until the hub asks for it. It is never sent
+			// unasked, because hubWait ends the request first.
+			ExpectContinueTimeout: 2 * hubWait,
+		}},
+	}
+}
+
+// post sends a message through the hub, starting one when there is none.
+func (c *hubClient) post(to route, text string) (slackMessage, error) {
+	var posted slackMessage
+	request := hubRequest{Op: opPost, Workspace: to.workspace, Channel: to.channel, Text: text}
+	deadline := time.Now().Add(hubWait)
+	for {
+		err := c.send(request, deadline, &posted)
+		var failure *wireError
+		switch {
+		case err == nil:
+			return posted, nil
+		case errors.Is(err, errNoHub):
+			started, err := c.startHub(deadline)
+			if err != nil {
+				return posted, err
+			}
+			if started {
+				continue
+			}
+		case errors.Is(err, errNotTaken):
+		case errors.As(err, &failure) && failure.Code == codeSendAgain:
+			// The post may have been queued for any length of time, so the
+			// wait for the next hub starts here.
+			deadline = time.Now().Add(hubWait)
+		default:
+			return posted, err
+		}
+		if err := pauseForHub(deadline); err != nil {
+			return posted, err
+		}
+	}
+}
+
+// restart asks a running hub to make way for one that reads the tokens file
+// again. With no hub running it does nothing.
+func (c *hubClient) restart() error {
+	deadline := time.Now().Add(hubWait)
+	for {
+		err := c.send(hubRequest{Op: opRestart}, deadline, &struct{}{})
+		var failure *wireError
+		switch {
+		case errors.Is(err, errNoHub):
+			return nil
+		case errors.As(err, &failure) && failure.Code == codeSendAgain:
+			return nil // The hub is already draining.
+		case !errors.Is(err, errNotTaken):
+			return err
+		}
+		if err := pauseForHub(deadline); err != nil {
+			return err
+		}
+	}
+}
+
+func pauseForHub(deadline time.Time) error {
+	if time.Until(deadline) <= hubRetryPause {
+		return errHubWait()
+	}
+	time.Sleep(hubRetryPause)
+	return nil
+}
+
+func errHubWait() error {
+	return fmt.Errorf("no hub took the request within %s", hubWait)
+}
+
+// send makes one request. A hub must take it before deadline; its answer may
+// take any time. The error is errNoHub or errNotTaken when the hub did not get
+// the request, and a *wireError when the hub answered with a failure.
+func (c *hubClient) send(request hubRequest, deadline time.Time, result any) error {
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tooLate := time.AfterFunc(time.Until(deadline), cancel)
+	defer tooLate.Stop()
+	// The hub asks for the body when it takes the request. Without that, the
+	// request can be sent again and no post is made twice.
+	var taken atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{Got100Continue: func() {
+		taken.Store(true)
+		tooLate.Stop()
+	}})
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://hub/", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	httpRequest.Header.Set("Content-Type", "application/json")
+	httpRequest.Header.Set("Expect", "100-continue")
+	httpRequest.Header.Set(protocolHeader, version)
+	httpRequest.Header.Set(starterHeader, c.starter)
+
+	response, err := c.http.Do(httpRequest)
+	if err == nil {
+		defer func() { _ = response.Body.Close() }()
+		var body []byte
+		if body, err = io.ReadAll(response.Body); err == nil {
+			return readAnswer(response, body, result)
+		}
+	}
+	var dial *net.OpError
+	switch {
+	case taken.Load():
+		return fmt.Errorf("the hub went away before it answered, so the request may or may not have been carried out: %w", err)
+	case ctx.Err() != nil:
+		return errHubWait()
+	case errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.ECONNREFUSED):
+		return errNoHub
+	// On Linux, EAGAIN means that the socket's queue of connections is full, so
+	// a later try can succeed.
+	case errors.As(err, &dial) && dial.Op == "dial" && !errors.Is(err, syscall.EAGAIN):
+		return fmt.Errorf("connecting to the hub: %w", err)
+	}
+	return errNotTaken
+}
+
+func readAnswer(response *http.Response, body []byte, result any) error {
+	if response.StatusCode == http.StatusOK {
+		if err := json.Unmarshal(body, result); err != nil {
+			return fmt.Errorf("reading the hub's answer: %w", err)
+		}
+		return nil
+	}
+	var failed errorBody
+	if err := json.Unmarshal(body, &failed); err != nil || failed.Error == nil {
+		return fmt.Errorf("the hub answered with status %s and no error it names", response.Status)
+	}
+	if failed.Error.Code == codeProtocolMismatch {
+		hubVersion := strings.TrimPrefix(response.Header.Get("Upgrade"), programName+"/")
+		failed.Error.Message = mismatchMessage(hubVersion)
+	}
+	return failed.Error
+}
+
+func mismatchMessage(hubVersion string) string {
+	message := fmt.Sprintf("this command has version %s and the running hub version %s", version, hubVersion)
+	if compareVersions(hubVersion, version) > 0 {
+		message += "; update the slack-remote-control plugin in this session"
+	}
+	return message
+}
+
+// startHub starts this program as a hub that outlives it. It reports whether
+// the hub is ready; false without an error means that another hub holds the
+// lock.
+func (c *hubClient) startHub(deadline time.Time) (ready bool, err error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return false, fmt.Errorf("finding this program: %w", err)
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return false, fmt.Errorf("starting a hub: %w", err)
+	}
+	defer func() { _ = reader.Close() }()
+	started := exec.Command(executable, hubSubcommand) //nolint:gosec // G204: the program is this one.
+	started.Dir = c.dir
+	started.Env = append(os.Environ(), starterEnv+"="+c.starter)
+	started.Stdout = writer
+	started.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	err = started.Start()
+	_ = writer.Close()
+	if err != nil {
+		return false, fmt.Errorf("starting a hub: %w", err)
+	}
+
+	if err := reader.SetReadDeadline(deadline); err != nil {
+		return false, fmt.Errorf("starting a hub: %w", err)
+	}
+	report, err := bufio.NewReader(reader).ReadString('\n')
+	report = strings.TrimSpace(report)
+	if report == hubReady {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		_ = started.Process.Kill()
+		_ = started.Wait()
+		return false, errHubWait()
+	}
+	exit := started.Wait()
+	switch {
+	case report != "":
+		return false, errors.New(report)
+	case exit != nil:
+		return false, fmt.Errorf("the hub failed before it was ready: %w", exit)
+	}
+	return false, nil
+}

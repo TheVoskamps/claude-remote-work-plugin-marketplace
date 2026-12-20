@@ -1,0 +1,115 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os/exec"
+	"regexp"
+	"strings"
+)
+
+// repository names a repository as a route key does.
+type repository struct {
+	host  string
+	owner string
+	name  string
+}
+
+var (
+	repoArgumentPattern = regexp.MustCompile(`^([^/\s]+)/([^/\s]+)/([^/\s]+)$`)
+
+	remotePatterns = []*regexp.Regexp{
+		regexp.MustCompile(`^git@([^/:@\s]+):([^/\s]+)/([^/\s]+?)(?:\.git)?$`),
+		regexp.MustCompile(`^ssh://git@([^/:@\s]+)/([^/\s]+)/([^/\s]+?)(?:\.git)?$`),
+		regexp.MustCompile(`^https://([^/:@\s]+)/([^/\s]+)/([^/\s]+?)(?:\.git)?$`),
+	}
+)
+
+// runPost is the `post` command.
+func runPost(args []string, stdout io.Writer) error {
+	flags := newFlagSet("post")
+	repoArgument := flags.String("repo", "", "")
+	positional, err := parseArgs(flags, args, 1)
+	if err != nil {
+		return err
+	}
+	text := positional[0]
+	if text == "" {
+		return errors.New("the text to post is empty")
+	}
+
+	var repo repository
+	repoGiven := false
+	flags.Visit(func(*flag.Flag) { repoGiven = true })
+	if repoGiven {
+		repo, err = parseRepoArgument(*repoArgument)
+	} else {
+		repo, err = originRepository()
+	}
+	if err != nil {
+		return err
+	}
+	loaded, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	to, err := loaded.routeFor(repo)
+	if err != nil {
+		return err
+	}
+	dir, err := stateDir()
+	if err != nil {
+		return err
+	}
+	posted, err := newHubClient(dir).post(to, text)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "posted %s %s\n", posted.Channel, posted.TS)
+	return err
+}
+
+func parseRepoArgument(argument string) (repository, error) {
+	match := repoArgumentPattern.FindStringSubmatch(argument)
+	if match == nil {
+		return repository{}, fmt.Errorf("--repo is %q, not <host>/<owner>/<repo>", argument)
+	}
+	return repository{match[1], match[2], match[3]}, nil
+}
+
+// originRepository returns the repository the current checkout's `origin`
+// remote names.
+func originRepository() (repository, error) {
+	if _, err := git("rev-parse", "--git-dir"); err != nil {
+		return repository{}, fmt.Errorf("finding the repository without --repo needs a git checkout: %w", err)
+	}
+	remote, err := git("remote", "get-url", "origin")
+	if err != nil {
+		return repository{}, fmt.Errorf("the checkout has no usable `origin` remote: %w", err)
+	}
+	return parseRemote(remote)
+}
+
+// parseRemote reads a remote URL. Its error leaves the URL out, which may carry
+// a credential.
+func parseRemote(remote string) (repository, error) {
+	for _, pattern := range remotePatterns {
+		if match := pattern.FindStringSubmatch(remote); match != nil {
+			return repository{match[1], match[2], match[3]}, nil
+		}
+	}
+	return repository{}, errors.New("the `origin` remote has none of the forms git@<host>:<owner>/<repo>, " +
+		"ssh://git@<host>/<owner>/<repo> and https://<host>/<owner>/<repo>")
+}
+
+// git runs a git command and returns its output. Its error carries git's own.
+func git(args ...string) (string, error) {
+	output, err := exec.Command("git", args...).Output() //nolint:gosec // G204: every caller passes literals.
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return "", errors.New(strings.TrimSpace(string(exit.Stderr)))
+	}
+	return strings.TrimSpace(string(output)), err
+}

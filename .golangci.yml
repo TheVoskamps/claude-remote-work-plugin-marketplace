@@ -1,0 +1,30 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - errorlint
+    - bodyclose
+    - gosec
+    - nolintlint
+  settings:
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    generated: lax
+    rules:
+      # In tests, errcheck reports cleanup calls such as Close and Kill, whose
+      # errors decide no result. bodyclose reports callers of a helper that has
+      # already closed the body. gosec reports the test binary, files and
+      # addresses that a test chooses itself.
+      - path: _test\.go$
+        linters:
+          - errcheck
+          - bodyclose
+          - gosec
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
