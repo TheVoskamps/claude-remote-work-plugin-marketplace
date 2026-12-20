@@ -15,6 +15,7 @@
   routed for a repository.
 - Routes in `config.yml`, by repository or by organization, and an
   `idle-timeout` for the hub.
-- The hub, a background process that makes the Slack calls, waits out
-  Slack's rate limits, and exits when idle.
+- The hub, a background process that makes the Slack calls of
+  `slack-remote-control post`, waits out Slack's rate limits, and exits
+  when idle.
 - Prebuilt binaries for macOS on arm64 and Linux on amd64 and arm64.
