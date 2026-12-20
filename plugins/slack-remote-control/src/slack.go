@@ -45,7 +45,8 @@ func temporary(err error) bool {
 // refusesToken reports whether a refusal is about the token of the call.
 func (r *slackRefusal) refusesToken() bool {
 	switch r.reason {
-	case "not_authed", "invalid_auth", "account_inactive", "token_expired", "token_revoked":
+	case "not_authed", "invalid_auth", "account_inactive", "token_expired", "token_revoked",
+		"not_allowed_token_type", "missing_scope", "team_access_not_granted":
 		return true
 	}
 	return false

@@ -24,8 +24,9 @@ const (
 	codeProtocolMismatch = "protocol-mismatch"
 	codeSlackError       = "slack-error"
 	codeSlackUnreachable = "slack-unreachable"
-	// codeSendAgain promises that a post did not reach Slack: a client sends it
-	// again on this code alone.
+	// codeSendAgain promises that the hub did not carry out the request: a post
+	// did not reach Slack, and a subscribe opened no stream. It is the
+	// only code on which a client sends the request again.
 	codeSendAgain = "send-again"
 )
 

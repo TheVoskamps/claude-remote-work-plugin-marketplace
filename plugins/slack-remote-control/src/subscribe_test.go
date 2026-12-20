@@ -364,6 +364,7 @@ func TestRefusedHistory(t *testing.T) {
 	w := listening(t)
 	for reason, code := range map[string]string{
 		"not_in_channel": codeSlackError, "thread_not_found": codeSlackError, "token_revoked": codeTokensRefused,
+		"not_allowed_token_type": codeTokensRefused, "missing_scope": codeTokensRefused, "team_access_not_granted": codeTokensRefused,
 	} {
 		w.slack.setAnswer(func(call slackCall) slackAnswer {
 			if call.method == "conversations.replies" {
@@ -403,8 +404,11 @@ func TestReplyDuringTheHistory(t *testing.T) {
 		stream := w.follow("T1", "C1", "")
 		<-held
 		if drops {
-			w.slack.sendAll("T1", `{"type":"disconnect"}`)
+			// The held page lacks this reply, and no event brings it.
 			w.slack.change(func() { w.slack.messages["C1"] = append(w.slack.messages["C1"], numbered(2)) })
+			w.slack.sendAll("T1", `{"type":"disconnect"}`)
+			// A drop that the hub sees only after its answer ends the stream.
+			eventually(t, "the hub reads the thread again", func() bool { return len(w.slack.made("conversations.replies")) > 1 })
 		} else {
 			w.slack.say("T1", "C1", numbered(2))
 			w.slack.deliver("T1", numbered(1))
