@@ -21,7 +21,8 @@ func (f *commandFailure) Error() string { return f.message }
 
 // argumentUsage is what a command takes after its name.
 var argumentUsage = map[string]string{
-	"post": " [--repo=<host>/<owner>/<repo>] <text>",
+	"app-link": " <name>",
+	"post":     " [--repo=<host>/<owner>/<repo>] <text>",
 }
 
 func main() {

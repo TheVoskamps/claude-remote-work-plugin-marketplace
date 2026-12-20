@@ -5,10 +5,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestParseConfig(t *testing.T) {
@@ -277,11 +280,34 @@ func TestAppLinkCarriesTheShippedManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	link, err := url.Parse(appLink(string(manifest)))
-	if err != nil {
-		t.Fatal(err)
+	parse := func(text string) map[string]any {
+		t.Helper()
+		var parsed map[string]any
+		if err := yaml.Unmarshal([]byte(text), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		return parsed
 	}
-	if link.Host != "api.slack.com" || link.Query().Get("new_app") != "1" || link.Query().Get("manifest_yaml") != string(manifest) {
-		t.Errorf("the link is %s", link)
+	for _, name := range []string{"Claude Code (mac)", "true", `a: "b" # 'c'`, strings.Repeat("é", 35)} {
+		text, err := appLink(manifest, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		link, err := url.Parse(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := parse(string(manifest))
+		want["display_information"].(map[string]any)["name"] = name
+		want["features"].(map[string]any)["bot_user"].(map[string]any)["display_name"] = name
+		got := parse(link.Query().Get("manifest_yaml"))
+		if link.Host != "api.slack.com" || link.Query().Get("new_app") != "1" || !reflect.DeepEqual(got, want) {
+			t.Errorf("the link for %q is %s", name, link)
+		}
+	}
+	for name, says := range map[string]string{"": "empty", strings.Repeat("é", 36): "36 characters"} {
+		if link, err := appLink(manifest, name); link != "" || err == nil || !strings.Contains(err.Error(), says) {
+			t.Errorf("the name %q gives %q, %v", name, link, err)
+		}
 	}
 }
