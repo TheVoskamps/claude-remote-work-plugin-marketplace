@@ -22,7 +22,8 @@ import (
 )
 
 // The tests run this test binary as slack-remote-control: with asProgramEnv
-// set, TestMain runs the program. The other variables set what a test shortens.
+// set, TestMain runs the program. The other variables replace the program's
+// version and timeouts.
 const (
 	asProgramEnv    = "SLACK_REMOTE_CONTROL_TEST_PROGRAM"
 	versionEnv      = "SLACK_REMOTE_CONTROL_TEST_VERSION"
