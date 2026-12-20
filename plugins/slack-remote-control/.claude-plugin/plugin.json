@@ -1,7 +1,7 @@
 {
   "name": "slack-remote-control",
   "description": "Route a repository or an organization to a Slack channel and post to that channel",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": {
     "name": "Edwin Voskamp",
     "email": "edwin.claude-remote-work-plugin-marketplace@thevoskam.ps"
