@@ -75,8 +75,8 @@ channel's name in a YAML comment.
 
 ### Idle timeout
 
-Every Slack call goes through a hub, a background process the first
-post starts. `idle-timeout` is how long the hub stays up with no
+Every post goes through a hub, a background process the first post
+starts. `idle-timeout` is how long the hub stays up with no
 request open, as a Go duration such as `90s`, `5m` or `1h`. Unset, it
 is `5m`. With `0` the hub exits as soon as its last request closes.
 
