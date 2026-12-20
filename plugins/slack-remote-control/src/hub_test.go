@@ -54,6 +54,11 @@ func TestErrorTable(t *testing.T) {
 		{"POST", "/", version, `{"op":"post","workspace":"T1","channel":"C1"}`, codeBadRequest, "text"},
 		{"POST", "/", version, postBody("", "C1", "x"), codeBadRequest, "workspace"},
 		{"POST", "/", version, postBody("T1", "", "x"), codeBadRequest, "channel"},
+		{"POST", "/", version, subscribeBody("T1", "C1", "", ""), codeBadRequest, "thread_ts"},
+		{"POST", "/", version, subscribeBody("T9", "C1", "1.0", ""), codeNoTokens, "T9"},
+		{"POST", "/", version, subscribeBody("T2", "C1", "1.0", ""), codeTokensRefused, "bot token of workspace T2: invalid_auth"},
+		{"POST", "/", version, subscribeBody("T3", "C1", "1.0", ""), codeTokensRefused, "app-level token of workspace T3: invalid_auth"},
+		{"POST", "/", version, subscribeBody("T1", "Cerror", "1.0", ""), codeSlackError, "not_in_channel"},
 		{"POST", "/", version, `{"op":"dance"}`, codeUnknownOp, "dance"},
 		{"POST", "/", version, postBody("T9", "C1", "x"), codeNoTokens, "T9"},
 		{"POST", "/", version, postBody("T2", "C1", "x"), codeTokensRefused, "bot token of workspace T2: invalid_auth"},
@@ -274,11 +279,15 @@ func TestRateLimit(t *testing.T) {
 // for the answer.
 func (w *world) queue(channel, text string) net.Conn {
 	w.t.Helper()
+	return w.queueBody(postBody("T1", channel, text))
+}
+
+func (w *world) queueBody(body string) net.Conn {
+	w.t.Helper()
 	connection, err := w.dial(context.Background(), "", "")
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	body := postBody("T1", channel, text)
 	request, _ := http.NewRequest("POST", "http://hub/", strings.NewReader(body))
 	request.Header.Set(protocolHeader, version)
 	if err := request.Write(connection); err != nil {

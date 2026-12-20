@@ -208,6 +208,7 @@ func TestUsageFailures(t *testing.T) {
 		{}, {"dance"}, {"post"}, {"post", "a", "b"}, {"post", ""}, {"post", "--repo=", "x"}, {"post", "--repo=o/r", "x"},
 		{"post", "--what", "x"}, {"tokens", "xoxb-1"}, {"app-link"}, {"app-link", ""},
 		{"app-link", strings.Repeat("n", 36)}, {"app-link", "a", "b"}, {"hub", "x"}, {"post", "--repo=h/o/r", "x"},
+		{"test", "x"}, {"test", "--repo=o/r"}, {"test", "--repo=h/o/r"}, {"test"},
 	} {
 		status, stdout, stderr := w.run(args...)
 		if status != 1 || stdout != "" || !strings.HasPrefix(stderr, "slack-remote-control: ") || strings.Count(stderr, "\n") != 1 {

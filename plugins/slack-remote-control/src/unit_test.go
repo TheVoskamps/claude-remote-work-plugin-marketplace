@@ -54,6 +54,32 @@ func TestConfigDefaults(t *testing.T) {
 	if slackTimeout != 10*time.Second || hubWait != 15*time.Second || formTimeout != time.Hour {
 		t.Error("a timeout has another default than specified")
 	}
+	if pingInterval != 30*time.Second || pingTimeout != 10*time.Second {
+		t.Error("the pings have other times than specified")
+	}
+}
+
+func TestBackoff(t *testing.T) {
+	var retry backoff
+	for i, want := range []time.Duration{1, 2, 4, 8, 16, 32, 60, 60, 60} {
+		if got := retry.next(&slackRefusal{"fatal_error"}); got != want*time.Second {
+			t.Errorf("wait %d is %s; want %ds", i, got, want)
+		}
+	}
+	if got := retry.next(&slackRateLimit{7 * time.Second}); got != 7*time.Second {
+		t.Errorf("a rate limit of 7s waits %s", got)
+	}
+}
+
+func TestCompareTS(t *testing.T) {
+	ordered := []string{"9.000002", "10.000001", "10.000010", "1700000000.000000", "1700000000.000001"}
+	for i, a := range ordered {
+		for j, b := range ordered {
+			if got := compareTS(a, b); (got < 0) != (i < j) || (got > 0) != (i > j) {
+				t.Errorf("comparing %s with %s gives %d", a, b, got)
+			}
+		}
+	}
 }
 
 func TestConfigErrorsNameTheKey(t *testing.T) {

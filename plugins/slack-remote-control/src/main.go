@@ -23,6 +23,7 @@ func (f *commandFailure) Error() string { return f.message }
 var argumentUsage = map[string]string{
 	"app-link": " <name>",
 	"post":     " [--repo=<host>/<owner>/<repo>] <text>",
+	"test":     " [--repo=<host>/<owner>/<repo>]",
 }
 
 func main() {
@@ -45,7 +46,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func dispatch(args []string, stdout io.Writer) error {
-	const names = "app-link, hub, post or tokens"
+	const names = "app-link, hub, post, test or tokens"
 	if len(args) == 0 {
 		return errors.New("name a command: " + names)
 	}
@@ -56,6 +57,8 @@ func dispatch(args []string, stdout io.Writer) error {
 		return runHub(rest, stdout)
 	case "post":
 		return runPost(rest, stdout)
+	case "test":
+		return runTest(rest, stdout)
 	case "tokens":
 		return runTokens(rest, stdout)
 	default:

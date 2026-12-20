@@ -10,6 +10,8 @@ import (
 	"strings"
 )
 
+const repoFlag = "repo"
+
 // repository names a repository as a route key does.
 type repository struct {
 	host  string
@@ -29,8 +31,7 @@ var (
 
 // runPost is the `post` command.
 func runPost(args []string, stdout io.Writer) error {
-	flags := newFlagSet("post")
-	repoArgument := flags.String("repo", "", "")
+	flags := newRouteFlagSet("post")
 	positional, err := parseArgs(flags, args, 1)
 	if err != nil {
 		return err
@@ -39,23 +40,7 @@ func runPost(args []string, stdout io.Writer) error {
 	if text == "" {
 		return errors.New("the text to post is empty")
 	}
-
-	var repo repository
-	repoGiven := false
-	flags.Visit(func(*flag.Flag) { repoGiven = true })
-	if repoGiven {
-		repo, err = parseRepoArgument(*repoArgument)
-	} else {
-		repo, err = originRepository()
-	}
-	if err != nil {
-		return err
-	}
-	loaded, err := loadConfig()
-	if err != nil {
-		return err
-	}
-	to, err := loaded.routeFor(repo)
+	to, err := findRoute(flags)
 	if err != nil {
 		return err
 	}
@@ -69,6 +54,36 @@ func runPost(args []string, stdout io.Writer) error {
 	}
 	_, err = fmt.Fprintf(stdout, "posted %s %s\n", posted.Channel, posted.TS)
 	return err
+}
+
+// newRouteFlagSet returns the flags of a command that finds its route with
+// findRoute.
+func newRouteFlagSet(name string) *flag.FlagSet {
+	flags := newFlagSet(name)
+	flags.String(repoFlag, "", "")
+	return flags
+}
+
+// findRoute returns the route of the repository that --repo names, or without
+// it of the current checkout's.
+func findRoute(flags *flag.FlagSet) (route, error) {
+	var repo repository
+	var err error
+	repoGiven := false
+	flags.Visit(func(*flag.Flag) { repoGiven = true })
+	if repoGiven {
+		repo, err = parseRepoArgument(flags.Lookup(repoFlag).Value.String())
+	} else {
+		repo, err = originRepository()
+	}
+	if err != nil {
+		return route{}, err
+	}
+	loaded, err := loadConfig()
+	if err != nil {
+		return route{}, err
+	}
+	return loaded.routeFor(repo)
 }
 
 func parseRepoArgument(argument string) (repository, error) {

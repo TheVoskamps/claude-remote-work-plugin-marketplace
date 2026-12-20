@@ -12,6 +12,8 @@ type hubRequest struct {
 	Workspace string `json:"workspace,omitempty"`
 	Channel   string `json:"channel,omitempty"`
 	Text      string `json:"text,omitempty"`
+	ThreadTS  string `json:"thread_ts,omitempty"`
+	After     string `json:"after,omitempty"` // the newest reply a subscriber has seen
 }
 
 const (
@@ -22,8 +24,8 @@ const (
 	codeProtocolMismatch = "protocol-mismatch"
 	codeSlackError       = "slack-error"
 	codeSlackUnreachable = "slack-unreachable"
-	// codeSendAgain promises that the post did not reach Slack: a client sends
-	// it again on this code alone.
+	// codeSendAgain promises that a post did not reach Slack: a client sends it
+	// again on this code alone.
 	codeSendAgain = "send-again"
 )
 
