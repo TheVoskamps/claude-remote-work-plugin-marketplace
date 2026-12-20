@@ -219,6 +219,8 @@ func (s *slackClient) dialSocket(ctx context.Context, address string) (*websocke
 		}
 		return nil, fmt.Errorf("opening the WebSocket: %w", err)
 	}
+	// By default the library closes the connection on a message over 32 KiB,
+	// which an envelope can exceed.
 	connection.SetReadLimit(-1)
 	return connection, nil
 }

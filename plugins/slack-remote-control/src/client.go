@@ -226,7 +226,8 @@ func decodeInto(result any) func(io.Reader) error {
 }
 
 // readEvent decodes the data of a stream's next event into result. Its error is
-// errStreamEnded when the stream ends before the event is complete.
+// errStreamEnded when the stream ends before the event is complete. It may read
+// past the event, so a stream gives up only one event this way.
 func readEvent(stream io.Reader, result any) error {
 	lines := bufio.NewReader(stream)
 	var data string
