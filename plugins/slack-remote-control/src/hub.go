@@ -371,7 +371,7 @@ func (h *hub) restart(w http.ResponseWriter) {
 
 // post sends a message in its channel's turn, waiting as long as Slack's rate
 // limit asks. It gives up when the client disconnects or the hub drains, except
-// on a call that has already gone out.
+// on a chat.postMessage call that has already gone out.
 func (h *hub) post(client context.Context, request *hubRequest) (*slackMessage, *wireError) {
 	ctx, cancel := context.WithCancel(client)
 	defer cancel()
@@ -405,6 +405,7 @@ func (h *hub) sendOnce(ctx context.Context, request *hubRequest) (*slackMessage,
 	if err != nil {
 		return nil, err
 	}
+	// Ending this call early would leave unknown whether Slack took the post.
 	posted, err := h.slack.postMessage(context.WithoutCancel(ctx), pair.Bot, request.Channel, request.Text)
 	if err != nil {
 		return nil, err

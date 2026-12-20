@@ -347,7 +347,8 @@ func (w *world) request(client *http.Client, method, path, speaks, body string) 
 	return response, string(answer)
 }
 
-// wantCode checks a failure's status, code and body shape.
+// wantCode checks a failure's status, code and body shape, and returns its
+// message.
 func wantCode(t *testing.T, response *http.Response, body, code string) string {
 	t.Helper()
 	var failed map[string]map[string]string

@@ -23,6 +23,8 @@ const (
 	starterEnv    = "SLACK_REMOTE_CONTROL_STARTER"
 	starterHeader = "Slack-Remote-Control-Starter"
 
+	// protocolHeader carries the client's version. The hub refuses a request
+	// whose version is not its own.
 	protocolHeader = "Slack-Remote-Control-Protocol"
 
 	opPost    = "post"

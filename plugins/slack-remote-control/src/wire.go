@@ -22,7 +22,9 @@ const (
 	codeProtocolMismatch = "protocol-mismatch"
 	codeSlackError       = "slack-error"
 	codeSlackUnreachable = "slack-unreachable"
-	codeSendAgain        = "send-again"
+	// codeSendAgain promises that the post did not reach Slack: a client sends
+	// it again on this code alone.
+	codeSendAgain = "send-again"
 )
 
 var codeStatus = map[string]int{

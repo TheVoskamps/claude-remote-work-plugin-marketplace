@@ -16,6 +16,8 @@ import (
 )
 
 const (
+	// formTimedOutStatus is the exit status of `tokens` when nobody saved a
+	// pair in time. The slack-connect skill names the same number.
 	formTimedOutStatus = 3
 	maxFormBytes       = 64 << 10
 )

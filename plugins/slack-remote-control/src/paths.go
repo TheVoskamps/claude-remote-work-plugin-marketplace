@@ -40,8 +40,8 @@ func xdgDir(variable, fallback string) (string, error) {
 }
 
 // lockFile takes an exclusive flock on path, creating the file when it is
-// missing. With wait unset it returns syscall.EWOULDBLOCK when another process
-// holds the lock. Closing the file releases the lock.
+// missing. With wait unset its error wraps syscall.EWOULDBLOCK when another
+// process holds the lock. Closing the file releases the lock.
 func lockFile(path string, wait bool) (*os.File, error) {
 	file, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {

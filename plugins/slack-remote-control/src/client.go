@@ -162,6 +162,8 @@ func (c *hubClient) send(request hubRequest, deadline time.Time, result any) err
 		return errHubWait()
 	case errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.ECONNREFUSED):
 		return errNoHub
+	// On Linux, EAGAIN means that the socket's queue of connections is full, so
+	// a later try can succeed.
 	case errors.As(err, &dial) && dial.Op == "dial" && !errors.Is(err, syscall.EAGAIN):
 		return fmt.Errorf("connecting to the hub: %w", err)
 	}
