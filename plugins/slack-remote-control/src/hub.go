@@ -34,7 +34,7 @@ type hub struct {
 	tokens      map[string]tokenPair
 	idleTimeout time.Duration
 	starter     string
-	log         *log.Logger
+	log         *log.Logger // a value the hub did not write itself is logged with %q, which keeps an event on one line
 	listener    net.Listener
 
 	channels turns // one post at a time per channel
@@ -295,15 +295,17 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // readHubRequest returns the request once its protocol, operation and
 // arguments are right.
 func readHubRequest(w http.ResponseWriter, r *http.Request) (*hubRequest, *wireError) {
+	// Another version may use another method or path, so the version comes
+	// first.
+	clientVersion := r.Header.Get(protocolHeader)
+	if clientVersion != "" && clientVersion != version {
+		return nil, &wireError{codeProtocolMismatch, fmt.Sprintf("the client speaks version %s and the hub version %s", clientVersion, version)}
+	}
 	if r.Method != http.MethodPost || r.URL.Path != "/" {
 		return nil, &wireError{codeBadRequest, fmt.Sprintf("the hub answers only POST /, not %s %s", r.Method, r.URL.Path)}
 	}
-	clientVersion := r.Header.Get(protocolHeader)
 	if clientVersion == "" {
 		return nil, &wireError{codeBadRequest, "the request has no " + protocolHeader + " header"}
-	}
-	if clientVersion != version {
-		return nil, &wireError{codeProtocolMismatch, fmt.Sprintf("the client speaks version %s and the hub version %s", clientVersion, version)}
 	}
 
 	connection := http.NewResponseController(w)
@@ -388,7 +390,7 @@ func (h *hub) post(client context.Context, request *hubRequest) (*slackMessage, 
 		if !errors.As(err, &limit) {
 			return posted, h.describe(request, err)
 		}
-		h.log.Printf("workspace %s channel %s: rate limited for %s", request.Workspace, request.Channel, limit.retryAfter)
+		h.log.Printf("workspace %q channel %q: rate limited for %s", request.Workspace, request.Channel, limit.retryAfter)
 		select {
 		case <-time.After(limit.retryAfter):
 		case <-ctx.Done():
@@ -410,7 +412,7 @@ func (h *hub) sendOnce(ctx context.Context, request *hubRequest) (*slackMessage,
 	if err != nil {
 		return nil, err
 	}
-	h.log.Printf("workspace %s channel %s: posted %s", request.Workspace, posted.Channel, posted.TS)
+	h.log.Printf("workspace %q channel %q: posted %q", request.Workspace, posted.Channel, posted.TS)
 	return &posted, nil
 }
 
@@ -428,7 +430,7 @@ func (h *hub) describe(request *hubRequest, err error) *wireError {
 	default:
 		known = &wireError{codeSlackUnreachable, err.Error()}
 	}
-	h.log.Printf("workspace %s channel %s: %s: %s", request.Workspace, request.Channel, known.Code, known.Message)
+	h.log.Printf("workspace %q channel %q: %s: %q", request.Workspace, request.Channel, known.Code, known.Message)
 	return known
 }
 
@@ -460,7 +462,7 @@ func (h *hub) checkedPair(ctx context.Context, workspace string) (tokenPair, err
 	h.mu.Lock()
 	h.checked[workspace] = true
 	h.mu.Unlock()
-	h.log.Printf("workspace %s: Slack accepted the tokens", workspace)
+	h.log.Printf("workspace %q: Slack accepted the tokens", workspace)
 	return pair, nil
 }
 

@@ -58,7 +58,11 @@ func TestErrorTable(t *testing.T) {
 		{"POST", "/", version, postBody("T9", "C1", "x"), codeNoTokens, "T9"},
 		{"POST", "/", version, postBody("T2", "C1", "x"), codeTokensRefused, "bot token of workspace T2: invalid_auth"},
 		{"POST", "/", version, postBody("T3", "C1", "x"), codeTokensRefused, "app-level token of workspace T3: invalid_auth"},
+		{"GET", "/", "", good, codeBadRequest, "GET"},
+		{"POST", "/post", "", good, codeBadRequest, "/post"},
 		{"POST", "/", "9.9.9", good, codeProtocolMismatch, "9.9.9"},
+		{"GET", "/", "9.9.9", good, codeProtocolMismatch, "9.9.9"},
+		{"POST", "/post", "9.9.9", good, codeProtocolMismatch, "9.9.9"},
 		{"POST", "/", version, postBody("T1", "Cerror", "x"), codeSlackError, "not_in_channel"},
 		{"POST", "/", version, postBody("T1", "Chtml", "x"), codeSlackUnreachable, "500"},
 		{"POST", "/", version, postBody("T1", "Cnotok", "x"), codeSlackUnreachable, "JSON"},
@@ -210,6 +214,11 @@ func TestMissingPairEndsTheHubOnceNoClientIsConnected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The hub counts a connection once it has accepted it, which a dial does
+	// not wait for and an answer proves.
+	if response, body := w.request(clientOver(other), "POST", "/", version, postBody("T1", "C1", "x")); response.StatusCode != 200 {
+		t.Errorf("the other client gets %s", body)
+	}
 	close(release)
 	if status, _, stderr := client.ended(t); status != 1 || !strings.Contains(stderr, "account_inactive") {
 		t.Errorf("post exits %d with %q", status, stderr)
@@ -344,9 +353,6 @@ func TestRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer open.Close()
-	viaOpen := &http.Client{Transport: &http.Transport{
-		DialContext: func(context.Context, string, string) (net.Conn, error) { return open, nil },
-	}}
 
 	if response, body := w.request(nil, "POST", "/", version, `{"op":"restart"}`); response.StatusCode != 200 || body != "{}" {
 		t.Errorf("restart answers %d %s", response.StatusCode, body)
@@ -354,7 +360,7 @@ func TestRestart(t *testing.T) {
 	if !w.hubRunning() {
 		t.Error("the hub was gone before its last Slack call finished")
 	}
-	response, body := w.request(viaOpen, "POST", "/", version, postBody("T1", "C3", "refused"))
+	response, body := w.request(clientOver(open), "POST", "/", version, postBody("T1", "C3", "refused"))
 	wantCode(t, response, body, codeSendAgain)
 	late := w.start("post", "--repo=h/o/C3", "late")
 	time.Sleep(200 * time.Millisecond)
@@ -415,6 +421,54 @@ func TestNoHubInTime(t *testing.T) {
 	status, _, stderr = w.run("post", "--repo=h/o/C1", "x")
 	if status != 1 || !strings.Contains(stderr, "no hub took the request within 600ms") {
 		t.Errorf("post exits %d with %q", status, stderr)
+	}
+}
+
+func TestOneEventIsOneLogLine(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	const forged = "\r\nforged"
+	workspace := "T1" + forged
+	w.store(workspace, goodPair("T1"))
+	w.startHub()
+	var limited sync.Once
+	w.slack.setAnswer(func(call slackCall) slackAnswer {
+		switch call.channel {
+		case "Cposted" + forged:
+			return slackAnswer{body: `{"ok":true,"channel":"C1\r\nforged","ts":"1.0\r\nforged"}`}
+		case "Crefused" + forged:
+			return slackAnswer{body: `{"ok":false,"error":"no\r\nforged"}`}
+		case "Climited" + forged:
+			answer := slackAnswer{}
+			limited.Do(func() { answer = slackAnswer{status: 429, retryAfter: "0"} })
+			return answer
+		}
+		return slackAnswer{}
+	})
+	for _, post := range []struct {
+		workspace, channel string
+		status             int
+	}{
+		{workspace, "Cposted", 200},
+		{workspace, "Crefused", 502},
+		{workspace, "Climited", 200},
+		{"T9" + forged, "C1", 409},
+	} {
+		response, body := w.request(nil, "POST", "/", version, postBody(post.workspace, post.channel+forged, "x"))
+		if response.StatusCode != post.status {
+			t.Errorf("a post to %s answers %d %s", post.channel, response.StatusCode, body)
+		}
+	}
+
+	wants := []string{"started", "accepted the tokens", "posted", codeSlackError, "rate limited", "posted", codeNoTokens}
+	lines := strings.Split(strings.TrimSuffix(w.log(), "\n"), "\n")
+	if len(lines) != len(wants) {
+		t.Fatalf("%d events gave %d log lines: %q", len(wants), len(lines), lines)
+	}
+	for i, want := range wants {
+		if !regexp.MustCompile(`^\S+ \S+ \[\d+\] [^\r]*$`).MatchString(lines[i]) || !strings.Contains(lines[i], want) {
+			t.Errorf("log line %d is %q; want it to say %q", i, lines[i], want)
+		}
 	}
 }
 

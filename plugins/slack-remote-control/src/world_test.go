@@ -317,6 +317,13 @@ func (w *world) dial(context.Context, string, string) (net.Conn, error) {
 	return net.Dial("unix", filepath.Join(w.state, socketFileName))
 }
 
+// clientOver returns a client whose requests all go over connection.
+func clientOver(connection net.Conn) *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		DialContext: func(context.Context, string, string) (net.Conn, error) { return connection, nil },
+	}}
+}
+
 func postBody(workspace, channel, text string) string {
 	body, _ := json.Marshal(hubRequest{opPost, workspace, channel, text})
 	return string(body)
