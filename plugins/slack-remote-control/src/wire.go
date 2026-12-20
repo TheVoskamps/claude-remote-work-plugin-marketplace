@@ -1,0 +1,63 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"strconv"
+)
+
+// hubRequest is the body of a request to the hub.
+type hubRequest struct {
+	Op        string `json:"op"`
+	Workspace string `json:"workspace,omitempty"`
+	Channel   string `json:"channel,omitempty"`
+	Text      string `json:"text,omitempty"`
+}
+
+const (
+	codeBadRequest       = "bad-request"
+	codeUnknownOp        = "unknown-op"
+	codeNoTokens         = "no-tokens"
+	codeTokensRefused    = "tokens-refused"
+	codeProtocolMismatch = "protocol-mismatch"
+	codeSlackError       = "slack-error"
+	codeSlackUnreachable = "slack-unreachable"
+	codeSendAgain        = "send-again"
+)
+
+var codeStatus = map[string]int{
+	codeBadRequest:       http.StatusBadRequest,
+	codeUnknownOp:        http.StatusBadRequest,
+	codeNoTokens:         http.StatusConflict,
+	codeTokensRefused:    http.StatusConflict,
+	codeProtocolMismatch: http.StatusUpgradeRequired,
+	codeSlackError:       http.StatusBadGateway,
+	codeSlackUnreachable: http.StatusBadGateway,
+	codeSendAgain:        http.StatusServiceUnavailable,
+}
+
+// wireError is a failure as the hub answers it.
+type wireError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *wireError) Error() string { return e.Message }
+
+type errorBody struct {
+	Error *wireError `json:"error"`
+}
+
+// writeJSON answers with a JSON body. It leaves a failed write to the server,
+// which closes the connection.
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	data, err := json.Marshal(body)
+	if err != nil {
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}

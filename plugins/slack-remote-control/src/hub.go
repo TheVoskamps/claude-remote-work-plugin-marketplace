@@ -1,0 +1,472 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime/debug"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	maxRequestBytes = 1 << 20
+	// bodyTimeout bounds reading a request, so that a client that sends none
+	// cannot hold up a drain.
+	bodyTimeout = 10 * time.Second
+	// flushTimeout bounds how long a drained hub waits for its last answers
+	// to leave.
+	flushTimeout = time.Second
+)
+
+// hub serves every workspace's requests over one listening socket.
+type hub struct {
+	slack       *slackClient
+	tokens      map[string]tokenPair
+	idleTimeout time.Duration
+	starter     string
+	log         *log.Logger
+	listener    net.Listener
+
+	channels turns // one post at a time per channel
+	checks   turns // one token check at a time per workspace
+
+	drained   context.Context // done once the hub drains
+	drain     context.CancelFunc
+	drainOnce sync.Once
+
+	mu             sync.Mutex
+	lastLeft       *sync.Cond      // signalled when no request is open
+	checked        map[string]bool // the workspaces whose pair Slack accepted
+	draining       bool
+	open           int // open requests
+	connections    int
+	idleSince      time.Time
+	idleFor        time.Duration
+	idleTimer      *time.Timer
+	leaveWhenAlone bool // the starting client's pair was missing or refused
+}
+
+// runHub is the `hub` command. It reports to the client that started it on
+// stdout: hubReady, its error, or nothing when another hub holds the lock.
+func runHub(args []string, stdout io.Writer) error {
+	// A client may be gone before its hub reports to it.
+	signal.Ignore(syscall.SIGPIPE)
+	if _, err := parseArgs(newFlagSet(hubSubcommand), args, 0); err != nil {
+		return err
+	}
+	err := serveHub(stdout)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return nil
+	}
+	if err != nil {
+		_, _ = fmt.Fprintln(stdout, oneLine(err.Error()))
+	}
+	return err
+}
+
+// serveHub runs a hub until it has drained. Its error wraps
+// syscall.EWOULDBLOCK when another hub holds the lock.
+func serveHub(stdout io.Writer) error {
+	dir, err := stateDir()
+	if err != nil {
+		return err
+	}
+	lock, err := lockFile(filepath.Join(dir, hubLockName), false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Close() }()
+
+	loaded, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	logFile, err := os.OpenFile(filepath.Clean(filepath.Join(dir, hubLogName)), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("opening the log: %w", err)
+	}
+	defer func() { _ = logFile.Close() }()
+
+	listener, err := bindSocket(filepath.Join(dir, socketFileName))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = listener.Close() }()
+	// The tokens are read after the bind. A `tokens` command that finds no
+	// socket has then always stored its pair before this read.
+	tokens, err := loadTokens(dir)
+	if err != nil {
+		return err
+	}
+
+	if err := debug.SetCrashOutput(logFile, debug.CrashOptions{}); err != nil {
+		return fmt.Errorf("sending crashes to the log: %w", err)
+	}
+	h := newHub(listener, log.New(logFile, fmt.Sprintf("[%d] ", os.Getpid()), log.LstdFlags|log.Lmsgprefix))
+	h.tokens = tokens
+	h.idleTimeout = loaded.idleTimeout
+	h.starter = os.Getenv(starterEnv)
+
+	_, _ = fmt.Fprintln(stdout, hubReady)
+	if closer, ok := stdout.(io.Closer); ok {
+		_ = closer.Close()
+	}
+	h.serve()
+	return nil
+}
+
+// bindSocket listens on path. Only the holder of the hub lock may call it: it
+// deletes a socket that a killed hub left behind.
+func bindSocket(path string) (net.Listener, error) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("removing a stale socket: %w", err)
+	}
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, fmt.Errorf("binding the socket: %w", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return nil, errors.Join(fmt.Errorf("binding the socket: %w", err), listener.Close())
+	}
+	return listener, nil
+}
+
+func newHub(listener net.Listener, logger *log.Logger) *hub {
+	h := &hub{
+		slack:    newSlackClient(),
+		log:      logger,
+		listener: listener,
+		checked:  map[string]bool{},
+	}
+	h.lastLeft = sync.NewCond(&h.mu)
+	h.drained, h.drain = context.WithCancel(context.Background())
+	return h
+}
+
+// serve answers requests until the hub has drained.
+func (h *hub) serve() {
+	h.log.Printf("hub %s started", version)
+	// The client that started the hub needs time to send its first request,
+	// however short the idle timeout is.
+	h.mu.Lock()
+	h.startIdling(max(h.idleTimeout, hubWait))
+	h.mu.Unlock()
+
+	server := &http.Server{
+		Handler:                      h,
+		ConnState:                    h.connectionChanged,
+		ErrorLog:                     h.log,
+		ReadHeaderTimeout:            bodyTimeout,
+		DisableGeneralOptionsHandler: true,
+	}
+	go func() {
+		err := server.Serve(h.listener)
+		h.beginDrain(fmt.Sprintf("the socket closed: %v", err))
+	}()
+	<-h.drained.Done()
+	h.mu.Lock()
+	for h.open > 0 {
+		h.lastLeft.Wait()
+	}
+	h.mu.Unlock()
+
+	// The last answers may still be in the server's buffers.
+	ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)
+	defer cancel()
+	if err := server.Shutdown(ctx); err != nil {
+		_ = server.Close()
+	}
+	h.log.Print("hub exited")
+}
+
+// beginDrain makes the hub refuse new work, give up what Slack has not been
+// sent yet, and exit. Only its first call has an effect.
+func (h *hub) beginDrain(reason string) {
+	h.mu.Lock()
+	h.draining = true
+	h.mu.Unlock()
+	h.drainOnce.Do(func() {
+		h.log.Printf("draining: %s", reason)
+		_ = h.listener.Close()
+		h.drain()
+	})
+}
+
+// enter counts a request as open.
+func (h *hub) enter() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.open++
+	h.idleTimer.Stop()
+}
+
+func (h *hub) isDraining() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.draining
+}
+
+func (h *hub) leave() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.open--
+	if h.open > 0 {
+		return
+	}
+	h.lastLeft.Broadcast()
+	if !h.draining {
+		h.startIdling(h.idleTimeout)
+	}
+}
+
+// startIdling starts the wait after which a hub with no open request drains.
+// The caller holds h.mu.
+func (h *hub) startIdling(wait time.Duration) {
+	h.idleSince, h.idleFor = time.Now(), wait
+	h.idleTimer = time.AfterFunc(wait, func() {
+		h.mu.Lock()
+		// A timer that fired as a request arrived finds a newer idleSince.
+		idle := h.open == 0 && !h.draining && time.Since(h.idleSince) >= h.idleFor
+		if idle {
+			h.draining = true
+		}
+		h.mu.Unlock()
+		if idle {
+			h.beginDrain("no request within the idle timeout")
+		}
+	})
+}
+
+// connectionChanged counts connections, and drains a hub that has no more
+// reason to live once the last one closes.
+func (h *hub) connectionChanged(_ net.Conn, state http.ConnState) {
+	h.mu.Lock()
+	switch state {
+	case http.StateNew:
+		h.connections++
+	case http.StateClosed:
+		h.connections--
+	}
+	alone := h.leaveWhenAlone && h.connections == 0 && !h.draining
+	if alone {
+		h.draining = true
+	}
+	h.mu.Unlock()
+	if alone {
+		h.beginDrain("the starting client's tokens are missing or refused")
+	}
+}
+
+func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.enter()
+	defer h.leave()
+
+	request, failure := readHubRequest(w, r)
+	if failure == nil && h.isDraining() {
+		failure = errSendAgain
+	}
+	if failure != nil {
+		h.fail(w, r, failure)
+		return
+	}
+	switch request.Op {
+	case opPost:
+		posted, failure := h.post(r.Context(), request)
+		if failure != nil {
+			h.fail(w, r, failure)
+			return
+		}
+		writeJSON(w, http.StatusOK, posted)
+	case opRestart:
+		h.restart(w)
+	}
+}
+
+// readHubRequest returns the request once its protocol, operation and
+// arguments are right.
+func readHubRequest(w http.ResponseWriter, r *http.Request) (*hubRequest, *wireError) {
+	if r.Method != http.MethodPost || r.URL.Path != "/" {
+		return nil, &wireError{codeBadRequest, fmt.Sprintf("the hub answers only POST /, not %s %s", r.Method, r.URL.Path)}
+	}
+	clientVersion := r.Header.Get(protocolHeader)
+	if clientVersion == "" {
+		return nil, &wireError{codeBadRequest, "the request has no " + protocolHeader + " header"}
+	}
+	if clientVersion != version {
+		return nil, &wireError{codeProtocolMismatch, fmt.Sprintf("the client speaks version %s and the hub version %s", clientVersion, version)}
+	}
+
+	connection := http.NewResponseController(w)
+	if err := connection.SetReadDeadline(time.Now().Add(bodyTimeout)); err != nil {
+		return nil, &wireError{codeBadRequest, "the request could not be read: " + err.Error()}
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
+	if err != nil {
+		return nil, &wireError{codeBadRequest, "the request could not be read: " + err.Error()}
+	}
+	// The request's context ends with a failed read, so a deadline left in
+	// place would end a post that waits longer.
+	if err := connection.SetReadDeadline(time.Time{}); err != nil {
+		return nil, &wireError{codeBadRequest, "the request could not be read: " + err.Error()}
+	}
+
+	var request hubRequest
+	if err := json.Unmarshal(body, &request); err != nil {
+		return nil, &wireError{codeBadRequest, "the body is not a JSON object with text arguments"}
+	}
+	required := map[string]string{"op": request.Op}
+	switch request.Op {
+	case "", opRestart:
+	case opPost:
+		required["workspace"], required["channel"], required["text"] = request.Workspace, request.Channel, request.Text
+	default:
+		return nil, &wireError{codeUnknownOp, fmt.Sprintf("the hub has no operation %q", request.Op)}
+	}
+	for _, name := range []string{"op", "workspace", "channel", "text"} {
+		if value, needed := required[name]; needed && value == "" {
+			return nil, &wireError{codeBadRequest, fmt.Sprintf("the argument %q is missing", name)}
+		}
+	}
+	return &request, nil
+}
+
+var errSendAgain = &wireError{codeSendAgain, "the hub is restarting and did not send the post; send it again"}
+
+func (h *hub) fail(w http.ResponseWriter, r *http.Request, failure *wireError) {
+	switch failure.Code {
+	case codeProtocolMismatch:
+		w.Header().Set("Upgrade", programName+"/"+version)
+	case codeNoTokens, codeTokensRefused:
+		if h.starter != "" && r.Header.Get(starterHeader) == h.starter {
+			h.mu.Lock()
+			h.leaveWhenAlone = true
+			h.mu.Unlock()
+		}
+	}
+	writeJSON(w, codeStatus[failure.Code], errorBody{failure})
+}
+
+// restart answers before the hub drains. It refuses new posts before it
+// answers, so that none sent after the answer goes out with the old tokens.
+func (h *hub) restart(w http.ResponseWriter) {
+	h.mu.Lock()
+	h.draining = true
+	h.mu.Unlock()
+	writeJSON(w, http.StatusOK, struct{}{})
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		h.log.Printf("answering a restart: %v", err)
+	}
+	h.beginDrain("a restart was asked for")
+}
+
+// post sends a message in its channel's turn, waiting as long as Slack's rate
+// limit asks. It gives up when the client disconnects or the hub drains, except
+// on a call that has already gone out.
+func (h *hub) post(client context.Context, request *hubRequest) (*slackMessage, *wireError) {
+	ctx, cancel := context.WithCancel(client)
+	defer cancel()
+	defer context.AfterFunc(h.drained, cancel)()
+
+	endTurn, err := h.channels.take(ctx, request.Workspace+"/"+request.Channel)
+	if err != nil {
+		return nil, errSendAgain
+	}
+	defer endTurn()
+	for {
+		posted, err := h.sendOnce(ctx, request)
+		var limit *slackRateLimit
+		if !errors.As(err, &limit) {
+			return posted, h.describe(request, err)
+		}
+		h.log.Printf("workspace %s channel %s: rate limited for %s", request.Workspace, request.Channel, limit.retryAfter)
+		select {
+		case <-time.After(limit.retryAfter):
+		case <-ctx.Done():
+			return nil, errSendAgain
+		}
+	}
+}
+
+func (h *hub) sendOnce(ctx context.Context, request *hubRequest) (*slackMessage, error) {
+	pair, err := h.checkedPair(ctx, request.Workspace)
+	if ctx.Err() != nil {
+		return nil, errSendAgain
+	}
+	if err != nil {
+		return nil, err
+	}
+	posted, err := h.slack.postMessage(context.WithoutCancel(ctx), pair.Bot, request.Channel, request.Text)
+	if err != nil {
+		return nil, err
+	}
+	h.log.Printf("workspace %s channel %s: posted %s", request.Workspace, posted.Channel, posted.TS)
+	return &posted, nil
+}
+
+// describe turns the error of a post into the answer to its client.
+func (h *hub) describe(request *hubRequest, err error) *wireError {
+	if err == nil {
+		return nil
+	}
+	var known *wireError
+	var refusal *slackRefusal
+	switch {
+	case errors.As(err, &known):
+	case errors.As(err, &refusal):
+		known = &wireError{codeSlackError, fmt.Sprintf("Slack refused the post to channel %s: %s", request.Channel, refusal.reason)}
+	default:
+		known = &wireError{codeSlackUnreachable, err.Error()}
+	}
+	h.log.Printf("workspace %s channel %s: %s: %s", request.Workspace, request.Channel, known.Code, known.Message)
+	return known
+}
+
+// checkedPair returns a workspace's pair once Slack has accepted both tokens.
+// It asks Slack again after every check that did not pass.
+func (h *hub) checkedPair(ctx context.Context, workspace string) (tokenPair, error) {
+	pair, stored := h.tokens[workspace]
+	if !stored {
+		return pair, &wireError{codeNoTokens, fmt.Sprintf("no tokens are stored for workspace %s", workspace)}
+	}
+	endTurn, err := h.checks.take(ctx, workspace)
+	if err != nil {
+		return pair, err
+	}
+	defer endTurn()
+	h.mu.Lock()
+	checked := h.checked[workspace]
+	h.mu.Unlock()
+	if checked {
+		return pair, nil
+	}
+
+	if _, err := h.slack.authTest(ctx, pair.Bot); err != nil {
+		return pair, pairError(workspace, "bot", err)
+	}
+	if err := h.slack.connectionsOpen(ctx, pair.App); err != nil {
+		return pair, pairError(workspace, "app-level", err)
+	}
+	h.mu.Lock()
+	h.checked[workspace] = true
+	h.mu.Unlock()
+	h.log.Printf("workspace %s: Slack accepted the tokens", workspace)
+	return pair, nil
+}
+
+func pairError(workspace, token string, err error) error {
+	var refusal *slackRefusal
+	if !errors.As(err, &refusal) {
+		return err
+	}
+	return &wireError{codeTokensRefused, fmt.Sprintf("Slack refused the %s token of workspace %s: %s", token, workspace, refusal.reason)}
+}

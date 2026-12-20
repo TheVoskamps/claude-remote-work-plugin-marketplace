@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Runs the slack-remote-control binary for this machine's OS and CPU.
+set -euo pipefail
+
+os=$(uname -s)
+cpu=$(uname -m)
+case $os in
+  Darwin) os=darwin ;;
+  Linux) os=linux ;;
+esac
+case $cpu in
+  aarch64) cpu=arm64 ;;
+  x86_64) cpu=amd64 ;;
+esac
+
+dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+binary=$dir/$os-$cpu/slack-remote-control
+if [[ ! -x $binary ]]; then
+  echo "slack-remote-control: no binary for OS $os and CPU $cpu" >&2
+  exit 1
+fi
+exec "$binary" "$@"
