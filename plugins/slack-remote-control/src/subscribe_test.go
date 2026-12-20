@@ -365,6 +365,8 @@ func TestRefusedHistory(t *testing.T) {
 	for reason, code := range map[string]string{
 		"not_in_channel": codeSlackError, "thread_not_found": codeSlackError, "token_revoked": codeTokensRefused,
 		"not_allowed_token_type": codeTokensRefused, "missing_scope": codeTokensRefused, "team_access_not_granted": codeTokensRefused,
+		"no_permission": codeTokensRefused, "two_factor_setup_required": codeTokensRefused,
+		"accesslimited": codeSlackError, "org_login_required": codeSlackError, "access_denied": codeSlackError,
 	} {
 		w.slack.setAnswer(func(call slackCall) slackAnswer {
 			if call.method == "conversations.replies" {
