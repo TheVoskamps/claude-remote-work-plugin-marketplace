@@ -500,7 +500,7 @@ func (h *hub) checkPair(ctx context.Context, workspace string, pair tokenPair) (
 	return address, nil
 }
 
-// tokenFailure is the error of a Slack call that checks one token of a pair.
+// tokenFailure is the error of a Slack call, with the token of a pair it used.
 type tokenFailure struct {
 	token string
 	err   error
