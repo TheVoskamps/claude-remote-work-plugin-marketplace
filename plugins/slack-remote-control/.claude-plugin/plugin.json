@@ -1,6 +1,6 @@
 {
   "name": "slack-remote-control",
-  "description": "Route a repository or an organization to a Slack channel and post to that channel",
+  "description": "Route a repository or an organization to a Slack channel, post to that channel and receive the replies in its threads",
   "version": "0.2.0",
   "author": {
     "name": "Edwin Voskamp",
