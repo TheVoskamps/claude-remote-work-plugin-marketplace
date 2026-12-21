@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.0
+
+- Changed: a route works only once a person has approved its channel in
+  a dialog at the terminal. Every existing route needs that approval
+  once: until then `slack-remote-control post` and
+  `slack-remote-control test` fail on it, saying to ask Claude to open
+  the approval dialog.
+- Changed: the approval dialog needs Claude Code 2.1.287 or later.
+- Added: the hub compares a channel's name and visibility with the
+  approved ones before every post and every reply it delivers. On any
+  difference it stops the channel both ways, and posts one notice in
+  each thread a command was waiting on, until a person approves the
+  channel again.
+- Added: the route keys `channel-approved-id`, `channel-name`,
+  `channel-visibility` and `channel-approved` in `config.yml`, which an
+  approval writes. Replies written before an approval are not
+  delivered.
+- Added: the MCP server `slack`, one per session, with the tool
+  `approve_channel`, which opens the approval dialog.
+- Added: the `/slack-remote-control:slack-connect` skill asks for the
+  approval before it posts its test message.
+- Added: the app manifest's bot scopes `channels:read` and
+  `groups:read`, which reading a channel's name and visibility needs.
+  An app created before this version gets them under **App Manifest**
+  and is installed again.
+
 ## 0.2.0
 
 - Changed: `slack-remote-control app-link` now requires the app's name
