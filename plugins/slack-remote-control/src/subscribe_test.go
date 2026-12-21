@@ -33,7 +33,7 @@ func subscribeAs(record channelRecord, workspace, channel, threadTS, after strin
 
 type streamEvent struct{ id, event, data string }
 
-// follower is a subscriber to the thread root of a channel.
+// follower is a subscriber to one thread of a channel.
 type follower struct {
 	t        *testing.T
 	answered chan struct{} // closed once response is set
