@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "slack": {
+      "type": "stdio",
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/slack-remote-control",
+      "args": ["session"]
+    }
+  }
+}

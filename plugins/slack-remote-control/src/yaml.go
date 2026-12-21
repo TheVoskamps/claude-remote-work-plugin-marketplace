@@ -1,16 +1,23 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
 
 // yamlEntry is one key of a YAML mapping with its value.
 type yamlEntry struct {
-	key   string
-	value *yaml.Node
+	key     string
+	value   *yaml.Node
+	keyNode *yaml.Node
 }
 
 // yamlRoot parses a document and returns its top-level entries.
@@ -46,7 +53,7 @@ func yamlEntries(name string, node *yaml.Node) ([]yamlEntry, error) {
 			return nil, fmt.Errorf("key `%s` is given twice", key.Value)
 		}
 		seen[key.Value] = true
-		entries = append(entries, yamlEntry{key.Value, node.Content[i+1]})
+		entries = append(entries, yamlEntry{key.Value, node.Content[i+1], node.Content[i]})
 	}
 	return entries, nil
 }
@@ -62,6 +69,118 @@ func yamlString(node *yaml.Node) (string, error) {
 		return "", errors.New("is empty")
 	}
 	return node.Value, nil
+}
+
+// yamlField is a key with the string to set it to.
+type yamlField struct{ key, value string }
+
+var yamlQuoted = regexp.MustCompile(`^(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\n]|'')*')`)
+
+// yamlSet returns the document data with fields set in one of its mappings and
+// every other byte as it was. It replaces the value of a key that is there, and
+// adds the others at the key beside: after its line in a block mapping, and
+// before it in a flow mapping. YAML has forms in which that gives another
+// document than meant, so the caller must parse the result and check it.
+func yamlSet(data []byte, mapping *yaml.Node, beside string, fields []yamlField) ([]byte, error) {
+	entries, err := yamlEntries("the mapping", mapping)
+	if err != nil {
+		return nil, err
+	}
+	present := map[string]yamlEntry{}
+	for _, entry := range entries {
+		present[entry.key] = entry
+	}
+	at, err := yamlOffset(data, present[beside].keyNode)
+	if err != nil {
+		return nil, err
+	}
+	before, after := "", ", "
+	if yamlTarget(mapping).Style&yaml.FlowStyle == 0 {
+		if at, err = yamlOffset(data, present[beside].value); err != nil {
+			return nil, err
+		}
+		if toEnd := bytes.IndexByte(data[at:], '\n'); toEnd >= 0 {
+			at += toEnd
+		} else {
+			at = len(data)
+		}
+		newline := "\n"
+		if at > 0 && at < len(data) && data[at-1] == '\r' {
+			newline = "\r\n"
+			at--
+		}
+		before, after = newline+strings.Repeat(" ", present[beside].keyNode.Column-1), ""
+	}
+
+	type edit struct {
+		start, end int
+		text       string
+	}
+	added := edit{start: at, end: at}
+	var edits []edit
+	for _, field := range fields {
+		text := yamlScalar(field.value)
+		old, exists := present[field.key]
+		if !exists {
+			added.text += before + field.key + ": " + text + after
+			continue
+		}
+		start, err := yamlOffset(data, old.value)
+		if err != nil {
+			return nil, err
+		}
+		written := yamlQuoted.Find(data[start:])
+		if written == nil && bytes.HasPrefix(data[start:], []byte(old.value.Value)) {
+			written = []byte(old.value.Value)
+		}
+		if written == nil {
+			return nil, fmt.Errorf("the value of `%s` is not on one line", field.key)
+		}
+		edits = append(edits, edit{start, start + len(written), text})
+	}
+	edits = append(edits, added)
+	// From the end, so that no edit moves the place of a next one.
+	slices.SortFunc(edits, func(a, b edit) int { return b.start - a.start })
+	for _, edit := range edits {
+		data = slices.Concat(data[:edit.start], []byte(edit.text), data[edit.end:])
+	}
+	return data, nil
+}
+
+// yamlOffset returns where in data a node starts.
+func yamlOffset(data []byte, node *yaml.Node) (int, error) {
+	if node == nil {
+		return 0, errors.New("the key to write beside is missing")
+	}
+	offset := 0
+	for range node.Line - 1 {
+		length := bytes.IndexByte(data[offset:], '\n')
+		if length < 0 {
+			return 0, errors.New("the file has line breaks other than LF and CRLF")
+		}
+		offset += length + 1
+	}
+	for range node.Column - 1 {
+		_, size := utf8.DecodeRune(data[offset:])
+		offset += size
+	}
+	return offset, nil
+}
+
+var yamlPlain = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{N} _:-]*$`)
+
+// yamlScalar writes a string on one line, quoted unless every YAML reader takes
+// the plain text for that string or for a time.
+func yamlScalar(text string) string {
+	var document yaml.Node
+	if yamlPlain.MatchString(text) && yaml.Unmarshal([]byte(text), &document) == nil {
+		node := document.Content[0]
+		if tag := node.ShortTag(); node.Kind == yaml.ScalarNode && node.Value == text && (tag == "!!str" || tag == "!!timestamp") {
+			return text
+		}
+	}
+	quoted, _ := json.Marshal(text) // A string always encodes, and to valid YAML.
+	return string(quoted)
 }
 
 func yamlEmpty(node *yaml.Node) bool {

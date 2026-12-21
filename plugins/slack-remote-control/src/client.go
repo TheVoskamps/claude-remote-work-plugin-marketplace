@@ -59,21 +59,33 @@ func newHubClient(dir string) *hubClient {
 // post sends a message through the hub, starting one when there is none.
 func (c *hubClient) post(to route, text string) (slackMessage, error) {
 	var posted slackMessage
-	request := hubRequest{Op: opPost, Workspace: to.workspace, Channel: to.channel, Text: text}
+	request := hubRequest{Op: opPost, Workspace: to.workspace, Channel: to.channel, Approved: &to.record, Text: text}
 	err := c.persist(request, decodeInto(&posted), isSendAgain)
 	return posted, err
 }
 
+// channel returns what a route's channel is now, starting a hub when there is
+// none.
+func (c *hubClient) channel(of route) (channelRecord, error) {
+	var current channelRecord
+	request := hubRequest{Op: opChannel, Workspace: of.workspace, Channel: of.channel}
+	err := c.persist(request, decodeInto(&current), func(err error) bool {
+		return isSendAgain(err) || errors.Is(err, errNoAnswer)
+	})
+	return current, err
+}
+
 // firstReply waits for the first reply a person makes in a thread and returns
-// its text. It subscribes again each time its stream ends before that.
+// its text. It subscribes again each time its stream ends before that, unless
+// the stream says that the channel changed.
 func (c *hubClient) firstReply(to route, threadTS string) (string, error) {
 	var text string
-	request := hubRequest{Op: opSubscribe, Workspace: to.workspace, Channel: to.channel, ThreadTS: threadTS}
+	request := hubRequest{Op: opSubscribe, Workspace: to.workspace, Channel: to.channel, Approved: &to.record, ThreadTS: threadTS}
 	read := func(body io.Reader) error {
 		var reply struct {
 			Text string `json:"text"`
 		}
-		if err := readEvent(body, &reply); err != nil {
+		if err := readReply(body, &reply); err != nil {
 			return err
 		}
 		text = reply.Text
@@ -225,28 +237,44 @@ func decodeInto(result any) func(io.Reader) error {
 	}
 }
 
-// readEvent decodes the data of a stream's next event into result. Its error is
-// errStreamEnded when the stream ends before the event is complete. It may read
-// past the event, so a stream gives up only one event this way.
-func readEvent(stream io.Reader, result any) error {
+// readReply decodes the data of a stream's next message event into result. Its
+// error is a *wireError when the stream says that the channel changed, and
+// errStreamEnded when the stream ends before either event is complete. It skips
+// events of other names. It may read past the event, so a stream gives up only
+// one reply this way.
+func readReply(stream io.Reader, result any) error {
 	lines := bufio.NewReader(stream)
-	var data string
+	var event, data string
 	for {
 		line, err := lines.ReadString('\n')
 		if err != nil {
 			return errStreamEnded
 		}
-		if line == "\n" {
-			break
-		}
-		if value, found := strings.CutPrefix(line, "data: "); found {
+		if value, found := strings.CutPrefix(line, "event: "); found {
+			event = strings.TrimSuffix(value, "\n")
+		} else if value, found := strings.CutPrefix(line, "data: "); found {
 			data = value
 		}
+		if line != "\n" {
+			continue
+		}
+		var changed wireError
+		switch event {
+		case eventMessage:
+			err = json.Unmarshal([]byte(data), result)
+		case eventChannelChanged:
+			if err = json.Unmarshal([]byte(data), &changed); err == nil {
+				return &changed
+			}
+		default:
+			event, data = "", ""
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("reading an event from the hub: %w", err)
+		}
+		return nil
 	}
-	if err := json.Unmarshal([]byte(data), result); err != nil {
-		return fmt.Errorf("reading an event from the hub: %w", err)
-	}
-	return nil
 }
 
 func readFailure(response *http.Response, body []byte) error {
@@ -299,6 +327,8 @@ func (c *hubClient) startHub(deadline time.Time) (ready bool, err error) {
 	report, err := bufio.NewReader(reader).ReadString('\n')
 	report = strings.TrimSpace(report)
 	if report == hubReady {
+		// A session server can outlive the hub, which would stay a zombie.
+		go func() { _ = started.Wait() }()
 		return true, nil
 	}
 	if errors.Is(err, os.ErrDeadlineExceeded) {

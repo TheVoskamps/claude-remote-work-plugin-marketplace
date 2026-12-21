@@ -21,6 +21,10 @@ routes:
   repo:github.com/TheVoskamps/Market:
     workspace: T1  # thevoskamps
     channel: C1
+    channel-approved-id: C1
+    channel-name: 2026
+    channel-visibility: private external-shared
+    channel-approved: 2026-12-18T09:30:00Z
   org:github.com/thevoskamps:
     workspace: T1
     channel: C2
@@ -32,10 +36,13 @@ routes:
 		t.Errorf("idle timeout is %s", parsed.idleTimeout)
 	}
 	for repo, want := range map[repository]route{
-		{"GitHub.com", "thevoskamps", "MARKET"}: {"T1", "C1"},
-		{"github.com", "TheVoskamps", "other"}:  {"T1", "C2"},
+		{"GitHub.com", "thevoskamps", "MARKET"}: {
+			"repo:github.com/TheVoskamps/Market", "T1", "C1", "C1",
+			channelRecord{"2026", "private external-shared", "2026-12-18T09:30:00Z"},
+		},
+		{"github.com", "TheVoskamps", "other"}: {"org:github.com/thevoskamps", "T1", "C2", "", channelRecord{}},
 	} {
-		if got, err := parsed.routeFor(repo); err != nil || got != want {
+		if got, err := parsed.routeFor(repo); err != nil || got != want || got.isApproved() != (want.approvedID != "") {
 			t.Errorf("route for %v is %v, %v; want %v", repo, got, err, want)
 		}
 	}
@@ -93,9 +100,11 @@ func TestConfigErrorsNameTheKey(t *testing.T) {
 		"idle-timeout: 1m\nidle-timeout: 2m": "idle-timeout",
 		entry + "    workspace: T1":          "repo:h/o/r",
 		entry + "    channel: C1":            "repo:h/o/r",
-		entry + "    workspace: T1\n    channel: C1\n    extra: x":       "extra",
-		"routes:\n  github.com/o/r:\n    workspace: T1\n    channel: C1": "github.com/o/r",
-		"routes:\n  org:h/o/r:\n    workspace: T1\n    channel: C1":      "org:h/o/r",
+		entry + "    workspace: T1\n    channel: C1\n    extra: x":                 "extra",
+		entry + "    workspace: T1\n    channel: C1\n    channel-visibility: open": "channel-visibility",
+		entry + "    workspace: T1\n    channel: C1\n    channel-approved: soon":   "channel-approved",
+		"routes:\n  github.com/o/r:\n    workspace: T1\n    channel: C1":           "github.com/o/r",
+		"routes:\n  org:h/o/r:\n    workspace: T1\n    channel: C1":                "org:h/o/r",
 		"routes: []": "routes",
 	} {
 		if _, err := parseConfig([]byte(text)); err == nil || !strings.Contains(err.Error(), want) {

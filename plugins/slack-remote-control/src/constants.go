@@ -3,10 +3,12 @@ package main
 import "time"
 
 const (
-	programName   = "slack-remote-control"
-	hubSubcommand = "hub"
+	programName       = "slack-remote-control"
+	hubSubcommand     = "hub"
+	sessionSubcommand = "session"
 
 	configFileName = "config.yml"
+	configLockName = "config.lock"
 	tokensFileName = "tokens"
 	tokensLockName = "tokens.lock"
 	socketFileName = "hub.sock"
@@ -27,9 +29,18 @@ const (
 	// whose version is not its own.
 	protocolHeader = "Slack-Remote-Control-Protocol"
 
+	// projectDirEnv names the directory a session started in. Claude Code sets
+	// it for the session's MCP servers.
+	projectDirEnv = "CLAUDE_PROJECT_DIR"
+
+	opChannel   = "channel"
 	opPost      = "post"
 	opRestart   = "restart"
 	opSubscribe = "subscribe"
+
+	// The names of a stream's events.
+	eventMessage        = "message"
+	eventChannelChanged = codeChannelChanged
 
 	// hubReady is the line a hub writes to the client that started it once
 	// its socket accepts requests.

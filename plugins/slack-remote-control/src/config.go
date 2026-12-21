@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,10 +14,29 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// The keys of a route. A person writes the first two, and an approval the rest.
+const (
+	workspaceKey  = "workspace"
+	channelKey    = "channel"
+	approvedIDKey = "channel-approved-id"
+	nameKey       = "channel-name"
+	visibilityKey = "channel-visibility"
+	approvedAtKey = "channel-approved"
+)
+
 // route is the Slack channel a repository or an organization reports to.
 type route struct {
-	workspace string
-	channel   string
+	key        string // as config.yml writes it
+	workspace  string
+	channel    string
+	approvedID string // the channel that record is about
+	record     channelRecord
+}
+
+// isApproved reports whether a person approved the route's channel. The record
+// means nothing otherwise.
+func (r route) isApproved() bool {
+	return r.approvedID == r.channel && r.record.Name != "" && r.record.Visibility != "" && r.record.At != ""
 }
 
 type config struct {
@@ -100,7 +120,7 @@ func (c *config) addRoutes(node *yaml.Node) error {
 }
 
 func parseRoute(entry yamlEntry) (route, error) {
-	var parsed route
+	parsed := route{key: entry.key}
 	fields, err := yamlEntries(fmt.Sprintf("route `%s`", entry.key), entry.value)
 	if err != nil {
 		return parsed, err
@@ -108,10 +128,18 @@ func parseRoute(entry yamlEntry) (route, error) {
 	for _, field := range fields {
 		var target *string
 		switch field.key {
-		case "workspace":
+		case workspaceKey:
 			target = &parsed.workspace
-		case "channel":
+		case channelKey:
 			target = &parsed.channel
+		case approvedIDKey:
+			target = &parsed.approvedID
+		case nameKey:
+			target = &parsed.record.Name
+		case visibilityKey:
+			target = &parsed.record.Visibility
+		case approvedAtKey:
+			target = &parsed.record.At
 		default:
 			return parsed, fmt.Errorf("route `%s` has the unknown key `%s`", entry.key, field.key)
 		}
@@ -125,7 +153,114 @@ func parseRoute(entry yamlEntry) (route, error) {
 	if parsed.channel == "" {
 		return parsed, fmt.Errorf("route `%s` has no `channel`", entry.key)
 	}
+	if visibility := parsed.record.Visibility; visibility != "" && !visibilityPattern.MatchString(visibility) {
+		return parsed, fmt.Errorf("route `%s`: `%s` is %q, which no channel has", entry.key, visibilityKey, visibility)
+	}
+	if at := parsed.record.At; at != "" {
+		if _, err := parsed.record.oldestTS(); err != nil {
+			return parsed, fmt.Errorf("route `%s`: `%s` is %q, which is not a time such as 2026-12-18T09:30:00Z", entry.key, approvedAtKey, at)
+		}
+	}
 	return parsed, nil
+}
+
+// saveApproval writes the approval of a route's channel into config.yml as it
+// is now. It fails when the route is no longer there or is about another
+// channel.
+func saveApproval(approved route, record channelRecord) error {
+	dir, err := stateDir()
+	if err != nil {
+		return err
+	}
+	lock, err := lockFile(filepath.Join(dir, configLockName), true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Close() }()
+
+	path, err := configPath()
+	if err != nil {
+		return err
+	}
+	// A rename onto a symbolic link would replace the link.
+	path, err = filepath.EvalSymlinks(path)
+	if err != nil {
+		return fmt.Errorf("reading the config: %w", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("reading the config: %w", err)
+	}
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		return fmt.Errorf("reading the config: %w", err)
+	}
+	data, err = withApproval(data, approved, record)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if err := replaceFile(path, data, info.Mode().Perm()); err != nil {
+		return fmt.Errorf("writing the config: %w", err)
+	}
+	return nil
+}
+
+// withApproval returns the config data with a route's approval set and every
+// other key and comment as it was.
+func withApproval(data []byte, approved route, record channelRecord) ([]byte, error) {
+	before, err := parseConfig(data)
+	if err != nil {
+		return nil, err
+	}
+	key := strings.ToLower(approved.key)
+	wanted, exists := before.routes[key]
+	if !exists {
+		return nil, fmt.Errorf("route `%s` is gone", approved.key)
+	}
+	if wanted.workspace != approved.workspace || wanted.channel != approved.channel {
+		return nil, fmt.Errorf("route `%s` now names another workspace or channel", approved.key)
+	}
+	mapping, err := routeNode(data, key)
+	if err != nil {
+		return nil, err
+	}
+	edited, err := yamlSet(data, mapping, channelKey, []yamlField{
+		{approvedIDKey, approved.channel}, {nameKey, record.Name}, {visibilityKey, record.Visibility}, {approvedAtKey, record.At},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("route `%s`: %w", approved.key, err)
+	}
+	wanted.approvedID, wanted.record = approved.channel, record
+	before.routes[key] = wanted
+	after, err := parseConfig(edited)
+	if err != nil || after.idleTimeout != before.idleTimeout || !maps.Equal(after.routes, before.routes) {
+		return nil, fmt.Errorf("route `%s` is written in a form that cannot be edited; "+
+			"give it lines of its own for `workspace` and `channel`", approved.key)
+	}
+	return edited, nil
+}
+
+// routeNode returns the mapping of the route with the lower-case key.
+func routeNode(data []byte, key string) (*yaml.Node, error) {
+	entries, err := yamlRoot(data)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if entry.key != "routes" {
+			continue
+		}
+		routes, err := yamlEntries("`routes`", entry.value)
+		if err != nil {
+			return nil, err
+		}
+		for _, route := range routes {
+			if strings.ToLower(route.key) == key {
+				return route.value, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("route `%s` is gone", key)
 }
 
 // routeFor returns the route of a repository: its own, or else its owner's.

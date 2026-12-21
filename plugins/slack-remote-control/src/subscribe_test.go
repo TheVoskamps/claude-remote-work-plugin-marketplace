@@ -21,7 +21,13 @@ import (
 const root = "100.000000"
 
 func subscribeBody(workspace, channel, threadTS, after string) string {
-	body, _ := json.Marshal(hubRequest{Op: opSubscribe, Workspace: workspace, Channel: channel, ThreadTS: threadTS, After: after})
+	return subscribeAs(recordOf(channel), workspace, channel, threadTS, after)
+}
+
+func subscribeAs(record channelRecord, workspace, channel, threadTS, after string) string {
+	body, _ := json.Marshal(hubRequest{
+		Op: opSubscribe, Workspace: workspace, Channel: channel, Approved: &record, ThreadTS: threadTS, After: after,
+	})
 	return string(body)
 }
 
@@ -38,8 +44,13 @@ type follower struct {
 
 func (w *world) follow(workspace, channel, after string) *follower {
 	w.t.Helper()
+	return w.followBody(subscribeBody(workspace, channel, root, after))
+}
+
+func (w *world) followBody(body string) *follower {
+	w.t.Helper()
 	f := &follower{t: w.t, answered: make(chan struct{}), events: make(chan streamEvent, 100)}
-	request, err := http.NewRequest("POST", "http://hub/", strings.NewReader(subscribeBody(workspace, channel, root, after)))
+	request, err := http.NewRequest("POST", "http://hub/", strings.NewReader(body))
 	if err != nil {
 		w.t.Fatal(err)
 	}
@@ -63,13 +74,21 @@ func (w *world) follow(workspace, channel, after string) *follower {
 		close(f.answered)
 		lines := bufio.NewReader(response.Body)
 		for {
-			var fields [4]string
-			for i := range fields {
-				if fields[i], err = lines.ReadString('\n'); err != nil {
+			var event streamEvent
+			for line := ""; line != "\n"; {
+				if line, err = lines.ReadString('\n'); err != nil {
 					return
 				}
+				switch {
+				case strings.HasPrefix(line, "id: "):
+					event.id = line
+				case strings.HasPrefix(line, "event: "):
+					event.event = line
+				default:
+					event.data += line
+				}
 			}
-			f.events <- streamEvent{fields[0], fields[1], fields[2] + fields[3]}
+			f.events <- event
 		}
 	}()
 	return f
@@ -292,11 +311,13 @@ func TestTemporaryFailures(t *testing.T) {
 		"silence":  {},
 		"a limit":  {status: 429, retryAfter: "1"},
 	}
-	for _, reason := range []string{"internal_error", "fatal_error", "service_unavailable", "ratelimited", "team_added_to_org"} {
+	for _, reason := range []string{
+		"internal_error", "fatal_error", "service_unavailable", "ratelimited", "team_added_to_org", "external_channel_migrating",
+	} {
 		failures[reason] = slackAnswer{body: `{"ok":false,"error":"` + reason + `"}`}
 	}
 	for name, failure := range failures {
-		for _, method := range []string{"apps.connections.open", "conversations.replies"} {
+		for _, method := range []string{"apps.connections.open", "conversations.replies", "conversations.info"} {
 			t.Run(name+" "+method, func(t *testing.T) {
 				t.Parallel()
 				w := listening(t, slackTimeoutEnv, "500ms")
@@ -367,15 +388,18 @@ func TestRefusedHistory(t *testing.T) {
 		"not_allowed_token_type": codeTokensRefused, "missing_scope": codeTokensRefused, "team_access_not_granted": codeTokensRefused,
 		"no_permission": codeTokensRefused, "two_factor_setup_required": codeTokensRefused,
 		"accesslimited": codeSlackError, "org_login_required": codeSlackError, "access_denied": codeSlackError,
+		"channel_not_found": codeSlackError,
 	} {
-		w.slack.setAnswer(func(call slackCall) slackAnswer {
-			if call.method == "conversations.replies" {
-				return slackAnswer{body: `{"ok":false,"error":"` + reason + `"}`}
+		for _, method := range []string{"conversations.replies", "conversations.info"} {
+			w.slack.setAnswer(func(call slackCall) slackAnswer {
+				if call.method == method {
+					return slackAnswer{body: `{"ok":false,"error":"` + reason + `"}`}
+				}
+				return slackAnswer{}
+			})
+			if says := w.follow("T1", "C1", "").fails(code); !strings.Contains(says, reason) {
+				t.Errorf("the message is %q; want it to say %s", says, reason)
 			}
-			return slackAnswer{}
-		})
-		if says := w.follow("T1", "C1", "").fails(code); !strings.Contains(says, reason) {
-			t.Errorf("the message is %q; want it to say %s", says, reason)
 		}
 	}
 }

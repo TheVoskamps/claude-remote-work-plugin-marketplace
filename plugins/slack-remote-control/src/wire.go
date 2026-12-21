@@ -8,12 +8,13 @@ import (
 
 // hubRequest is the body of a request to the hub.
 type hubRequest struct {
-	Op        string `json:"op"`
-	Workspace string `json:"workspace,omitempty"`
-	Channel   string `json:"channel,omitempty"`
-	Text      string `json:"text,omitempty"`
-	ThreadTS  string `json:"thread_ts,omitempty"`
-	After     string `json:"after,omitempty"` // the newest reply a subscriber has seen
+	Op        string         `json:"op"`
+	Workspace string         `json:"workspace,omitempty"`
+	Channel   string         `json:"channel,omitempty"`
+	Approved  *channelRecord `json:"approved,omitempty"` // the route's record of the channel
+	Text      string         `json:"text,omitempty"`
+	ThreadTS  string         `json:"thread_ts,omitempty"`
+	After     string         `json:"after,omitempty"` // the newest reply a subscriber has seen
 }
 
 const (
@@ -24,7 +25,10 @@ const (
 	codeProtocolMismatch = "protocol-mismatch"
 	codeSlackError       = "slack-error"
 	codeSlackUnreachable = "slack-unreachable"
-	// codeSendAgain promises that the hub did not carry out the request: a post
+	// codeChannelChanged means that the channel's name or visibility is not what
+	// the request's approved record says.
+	codeChannelChanged = "channel-changed"
+	//codeSendAgain promises that the hub did not carry out the request: a post
 	// did not reach Slack, and a subscribe opened no stream. It is the
 	// only code on which a client sends the request again.
 	codeSendAgain = "send-again"
@@ -38,6 +42,7 @@ var codeStatus = map[string]int{
 	codeProtocolMismatch: http.StatusUpgradeRequired,
 	codeSlackError:       http.StatusBadGateway,
 	codeSlackUnreachable: http.StatusBadGateway,
+	codeChannelChanged:   http.StatusConflict,
 	codeSendAgain:        http.StatusServiceUnavailable,
 }
 

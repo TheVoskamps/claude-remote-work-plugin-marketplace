@@ -48,8 +48,9 @@ type hub struct {
 	lastLeft       *sync.Cond          // signalled when no request is open
 	checked        map[string]bool     // the workspaces whose pair Slack accepted
 	openings       map[string]*opening // by workspace; nil while nothing connects
+	subscriptions  map[*subscription]bool
 	draining       bool
-	open           int // open requests
+	open           int // open requests and notices still to post
 	connections    int
 	idleSince      time.Time
 	idleFor        time.Duration
@@ -144,11 +145,12 @@ func bindSocket(path string) (net.Listener, error) {
 
 func newHub(listener net.Listener, logger *log.Logger) *hub {
 	h := &hub{
-		slack:    newSlackClient(),
-		log:      logger,
-		listener: listener,
-		checked:  map[string]bool{},
-		openings: map[string]*opening{},
+		slack:         newSlackClient(),
+		log:           logger,
+		listener:      listener,
+		checked:       map[string]bool{},
+		openings:      map[string]*opening{},
+		subscriptions: map[*subscription]bool{},
 	}
 	h.lastLeft = sync.NewCond(&h.mu)
 	h.drained, h.drain = context.WithCancel(context.Background())
@@ -205,7 +207,7 @@ func (h *hub) beginDrain(reason string) {
 	})
 }
 
-// enter counts a request as open.
+// enter counts a request, or a notice still to post, as open.
 func (h *hub) enter() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -283,6 +285,13 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch request.Op {
+	case opChannel:
+		current, failure := h.channel(r.Context(), request)
+		if failure != nil {
+			h.fail(w, r, failure)
+			return
+		}
+		writeJSON(w, http.StatusOK, current)
 	case opPost:
 		posted, failure := h.post(r.Context(), request)
 		if failure != nil {
@@ -336,6 +345,8 @@ func readHubRequest(w http.ResponseWriter, r *http.Request) (*hubRequest, *wireE
 	required := map[string]string{"op": request.Op}
 	switch request.Op {
 	case "", opRestart:
+	case opChannel:
+		required["workspace"], required["channel"] = request.Workspace, request.Channel
 	case opPost:
 		required["workspace"], required["channel"], required["text"] = request.Workspace, request.Channel, request.Text
 	case opSubscribe:
@@ -348,7 +359,27 @@ func readHubRequest(w http.ResponseWriter, r *http.Request) (*hubRequest, *wireE
 			return nil, &wireError{codeBadRequest, fmt.Sprintf("the argument %q is missing", name)}
 		}
 	}
+	if request.Op == opPost || request.Op == opSubscribe {
+		if err := request.checkApproved(); err != nil {
+			return nil, &wireError{codeBadRequest, err.Error()}
+		}
+	}
 	return &request, nil
+}
+
+func (r *hubRequest) checkApproved() error {
+	switch {
+	case r.Approved == nil:
+		return errors.New(`the argument "approved" is missing`)
+	case r.Approved.Name == "":
+		return errors.New(`the argument "approved" has no name`)
+	case !visibilityPattern.MatchString(r.Approved.Visibility):
+		return fmt.Errorf(`the argument "approved" has the visibility %q, which no channel has`, r.Approved.Visibility)
+	}
+	if _, err := r.Approved.oldestTS(); err != nil {
+		return fmt.Errorf(`the argument "approved" has no usable time: %w`, err)
+	}
+	return nil
 }
 
 var errSendAgain = &wireError{codeSendAgain, "the hub is restarting and did not carry out the request; send it again"}
@@ -393,23 +424,40 @@ func (h *hub) post(client context.Context, request *hubRequest) (*slackMessage, 
 		return nil, errSendAgain
 	}
 	defer endTurn()
+	var posted *slackMessage
+	err = h.waitOutLimits(ctx, request, func() error {
+		posted, err = h.sendOnce(ctx, request)
+		return err
+	})
+	return posted, h.describe(request, err)
+}
+
+// waitOutLimits repeats call, waiting as long as Slack asks, until it returns
+// anything but a rate limit. When ctx ends during a wait it returns
+// errSendAgain.
+func (h *hub) waitOutLimits(ctx context.Context, request *hubRequest, call func() error) error {
 	for {
-		posted, err := h.sendOnce(ctx, request)
+		err := call()
 		var limit *slackRateLimit
 		if !errors.As(err, &limit) {
-			return posted, h.describe(request, err)
+			return err
 		}
 		h.log.Printf("workspace %q channel %q: rate limited for %s", request.Workspace, request.Channel, limit.retryAfter)
 		select {
 		case <-time.After(limit.retryAfter):
 		case <-ctx.Done():
-			return nil, errSendAgain
+			return errSendAgain
 		}
 	}
 }
 
+// sendOnce checks the channel and posts to it. It returns errSendAgain when ctx
+// ends before the post has gone out.
 func (h *hub) sendOnce(ctx context.Context, request *hubRequest) (*slackMessage, error) {
 	pair, err := h.checkedPair(ctx, request.Workspace)
+	if err == nil {
+		err = h.checkBeforePost(ctx, request, pair)
+	}
 	if ctx.Err() != nil {
 		return nil, errSendAgain
 	}
@@ -417,7 +465,7 @@ func (h *hub) sendOnce(ctx context.Context, request *hubRequest) (*slackMessage,
 		return nil, err
 	}
 	// Ending this call early would leave unknown whether Slack took the post.
-	posted, err := h.slack.postMessage(context.WithoutCancel(ctx), pair.Bot, request.Channel, request.Text)
+	posted, err := h.slack.postMessage(context.WithoutCancel(ctx), pair.Bot, request.Channel, "", request.Text)
 	if err != nil {
 		return nil, err
 	}
@@ -425,8 +473,76 @@ func (h *hub) sendOnce(ctx context.Context, request *hubRequest) (*slackMessage,
 	return &posted, nil
 }
 
-// describe turns the error of a post or a subscribe into the answer to its
-// client. A refusal that is not yet a *wireError is a post's.
+func (h *hub) checkBeforePost(ctx context.Context, request *hubRequest, pair tokenPair) error {
+	current, err := h.slack.channelInfo(ctx, pair.Bot, request.Channel)
+	var refusal *slackRefusal
+	switch {
+	case errors.As(err, &refusal):
+		return &wireError{codeSlackError, refusedChannel(request, err)}
+	case err != nil:
+		return err
+	}
+	return h.compare(request, current)
+}
+
+// channel returns what a channel is now, waiting as long as Slack's rate limit
+// asks.
+func (h *hub) channel(client context.Context, request *hubRequest) (*channelRecord, *wireError) {
+	ctx, cancel := context.WithCancel(client)
+	defer cancel()
+	defer context.AfterFunc(h.drained, cancel)()
+
+	pair, err := h.storedPair(request.Workspace)
+	if err != nil {
+		return nil, h.describe(request, err)
+	}
+	var current channelRecord
+	err = h.waitOutLimits(ctx, request, func() error {
+		current, err = h.slack.channelInfo(ctx, pair.Bot, request.Channel)
+		return err
+	})
+	switch {
+	case ctx.Err() != nil:
+		return nil, errSendAgain
+	case err != nil:
+		return nil, h.describe(request, refusedRead(request, err, refusedChannel(request, err)))
+	case current.At == "":
+		return nil, h.describe(request, errors.New("answer to conversations.info has no date"))
+	}
+	return &current, nil
+}
+
+func refusedChannel(request *hubRequest, err error) string {
+	return fmt.Sprintf("Slack refused to describe channel %s: %s", request.Channel, err)
+}
+
+// refusedRead turns the error of a call that reads with the bot token into the
+// answer to a client when Slack refused the call: one about the token, or else
+// a slack-error that says otherwise. It returns any other error as it is.
+func refusedRead(request *hubRequest, err error, otherwise string) error {
+	var refusal *slackRefusal
+	switch {
+	case !errors.As(err, &refusal):
+		return err
+	case refusal.refusesToken():
+		return pairError(request.Workspace, &tokenFailure{"bot", err})
+	}
+	return &wireError{codeSlackError, otherwise}
+}
+
+// compare returns the failure for a channel that is not what the request's
+// record says, and nil for one that is. On a difference it ends the channel's
+// streams.
+func (h *hub) compare(request *hubRequest, current channelRecord) error {
+	if request.Approved.matches(current) {
+		return nil
+	}
+	h.endStreams(request.Workspace, request.Channel, current)
+	return request.Approved.changedError(request.Channel, current)
+}
+
+// describe turns the error of a request into the answer to its client. A refusal
+// that is not yet a *wireError is a post's.
 func (h *hub) describe(request *hubRequest, err error) *wireError {
 	if err == nil {
 		return nil
@@ -518,5 +634,5 @@ func pairError(workspace string, err error) error {
 	if !errors.As(err, &failure) || !errors.As(err, &refusal) {
 		return err
 	}
-	return &wireError{codeTokensRefused, fmt.Sprintf("Slack refused the %s token of workspace %s: %s", failure.token, workspace, refusal.reason)}
+	return &wireError{codeTokensRefused, fmt.Sprintf("Slack refused the %s token of workspace %s: %s", failure.token, workspace, failure)}
 }

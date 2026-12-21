@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io/fs"
 	"net"
 	"net/http"
@@ -15,6 +16,11 @@ import (
 	"testing"
 	"time"
 )
+
+func channelBody(workspace, channel string) string {
+	body, _ := json.Marshal(hubRequest{Op: opChannel, Workspace: workspace, Channel: channel})
+	return string(body)
+}
 
 func TestErrorTable(t *testing.T) {
 	t.Parallel()
@@ -30,6 +36,8 @@ func TestErrorTable(t *testing.T) {
 		switch call.channel {
 		case "Cerror":
 			return slackAnswer{body: `{"ok":false,"error":"not_in_channel"}`}
+		case "Cscope":
+			return slackAnswer{body: `{"ok":false,"error":"missing_scope"}`}
 		case "Chtml":
 			return slackAnswer{status: 500, body: "<html>"}
 		case "Cnotok":
@@ -55,6 +63,18 @@ func TestErrorTable(t *testing.T) {
 		{"POST", "/", version, postBody("", "C1", "x"), codeBadRequest, "workspace"},
 		{"POST", "/", version, postBody("T1", "", "x"), codeBadRequest, "channel"},
 		{"POST", "/", version, subscribeBody("T1", "C1", "", ""), codeBadRequest, "thread_ts"},
+		{"POST", "/", version, `{"op":"post","workspace":"T1","channel":"C1","text":"x"}`, codeBadRequest, "approved"},
+		{"POST", "/", version, `{"op":"subscribe","workspace":"T1","channel":"C1","thread_ts":"1.0"}`, codeBadRequest, "approved"},
+		{"POST", "/", version, subscribeAs(channelRecord{"", "private", "2026-12-18T09:30:00Z"}, "T1", "C1", "1.0", ""), codeBadRequest, "name"},
+		{"POST", "/", version, subscribeAs(channelRecord{"C1", "secret", "2026-12-18T09:30:00Z"}, "T1", "C1", "1.0", ""), codeBadRequest, "visibility"},
+		{"POST", "/", version, subscribeAs(channelRecord{"C1", "private", "soon"}, "T1", "C1", "1.0", ""), codeBadRequest, "time"},
+		{"POST", "/", version, channelBody("", "C1"), codeBadRequest, "workspace"},
+		{"POST", "/", version, channelBody("T1", ""), codeBadRequest, "channel"},
+		{"POST", "/", version, channelBody("T9", "C1"), codeNoTokens, "T9"},
+		{"POST", "/", version, channelBody("T2", "C1"), codeTokensRefused, "bot token of workspace T2: invalid_auth"},
+		{"POST", "/", version, channelBody("T1", "Cerror"), codeSlackError, "not_in_channel"},
+		{"POST", "/", version, channelBody("T1", "Cscope"), codeTokensRefused, "missing_scope; the Slack app lacks the scopes `channels:read` and `groups:read`"},
+		{"POST", "/", version, channelBody("T1", "Csilent"), codeSlackUnreachable, "within 300ms"},
 		{"POST", "/", version, subscribeBody("T9", "C1", "1.0", ""), codeNoTokens, "T9"},
 		{"POST", "/", version, subscribeBody("T2", "C1", "1.0", ""), codeTokensRefused, "bot token of workspace T2: invalid_auth"},
 		{"POST", "/", version, subscribeBody("T3", "C1", "1.0", ""), codeTokensRefused, "app-level token of workspace T3: invalid_auth"},
@@ -442,6 +462,9 @@ func TestOneEventIsOneLogLine(t *testing.T) {
 	w.startHub()
 	var limited sync.Once
 	w.slack.setAnswer(func(call slackCall) slackAnswer {
+		if call.method != "chat.postMessage" {
+			return slackAnswer{}
+		}
 		switch call.channel {
 		case "Cposted" + forged:
 			return slackAnswer{body: `{"ok":true,"channel":"C1\r\nforged","ts":"1.0\r\nforged"}`}

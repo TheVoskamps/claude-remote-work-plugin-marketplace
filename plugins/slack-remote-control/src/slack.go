@@ -36,7 +36,8 @@ func temporary(err error) bool {
 		return true
 	}
 	switch refusal.reason {
-	case "internal_error", "fatal_error", "service_unavailable", "ratelimited", "team_added_to_org":
+	case "internal_error", "fatal_error", "service_unavailable", "ratelimited", "team_added_to_org",
+		"external_channel_migrating":
 		return true
 	}
 	return false
@@ -130,11 +131,48 @@ type slackMessage struct {
 	TS      string `json:"ts"`
 }
 
-func (s *slackClient) postMessage(ctx context.Context, botToken, channel, text string) (slackMessage, error) {
+// postMessage posts in a channel, or in one of its threads when threadTS is not
+// empty.
+func (s *slackClient) postMessage(ctx context.Context, botToken, channel, threadTS, text string) (slackMessage, error) {
 	var posted slackMessage
 	arguments := map[string]string{"channel": channel, "text": text}
+	if threadTS != "" {
+		arguments["thread_ts"] = threadTS
+	}
 	err := s.call(ctx, "chat.postMessage", botToken, arguments, &posted)
 	return posted, err
+}
+
+// channelInfo returns what a channel is now. Its At is the time of Slack's
+// answer by Slack's clock, and empty when the answer has none.
+func (s *slackClient) channelInfo(ctx context.Context, botToken, channel string) (channelRecord, error) {
+	var answer struct {
+		Channel struct {
+			Name        string `json:"name"`
+			IsPrivate   bool   `json:"is_private"`
+			IsExtShared bool   `json:"is_ext_shared"`
+			IsOrgShared bool   `json:"is_org_shared"`
+		} `json:"channel"`
+	}
+	header, err := s.sendForm(ctx, "conversations.info", botToken, url.Values{"channel": {channel}}, &answer)
+	var refusal *slackRefusal
+	switch {
+	case errors.As(err, &refusal) && refusal.reason == "missing_scope":
+		return channelRecord{}, fmt.Errorf("%w; the Slack app lacks the scopes `channels:read` and `groups:read`: "+
+			"add them under App Manifest in the app's settings and install the app again", err)
+	case err != nil:
+		return channelRecord{}, err
+	case answer.Channel.Name == "":
+		return channelRecord{}, errors.New("answer to conversations.info names no channel")
+	}
+	current := channelRecord{
+		Name:       answer.Channel.Name,
+		Visibility: visibilityOf(answer.Channel.IsPrivate, answer.Channel.IsExtShared, answer.Channel.IsOrgShared),
+	}
+	if at, err := http.ParseTime(header.Get("Date")); err == nil {
+		current.At = recordTime(at)
+	}
+	return current, nil
 }
 
 // threadMessage is a message as Slack describes it, in a thread's history or in
@@ -197,13 +235,18 @@ func (s *slackClient) threadPage(ctx context.Context, botToken, channel, threadT
 			NextCursor string `json:"next_cursor"`
 		} `json:"response_metadata"`
 	}
-	// Slack ignores a JSON body for this method.
 	arguments := url.Values{"channel": {channel}, "ts": {threadTS}}
 	if cursor != "" {
 		arguments.Set("cursor", cursor)
 	}
-	err := s.send(ctx, "conversations.replies", botToken, "application/x-www-form-urlencoded", []byte(arguments.Encode()), &page)
+	_, err := s.sendForm(ctx, "conversations.replies", botToken, arguments, &page)
 	return page.Messages, page.Metadata.NextCursor, err
+}
+
+// sendForm makes one Web API call with form arguments, as send does. Slack
+// ignores a JSON body for conversations.info and conversations.replies.
+func (s *slackClient) sendForm(ctx context.Context, method, token string, arguments url.Values, result any) (http.Header, error) {
+	return s.send(ctx, method, token, "application/x-www-form-urlencoded", []byte(arguments.Encode()), result)
 }
 
 // call makes one Web API call with JSON arguments, as send does.
@@ -212,45 +255,46 @@ func (s *slackClient) call(ctx context.Context, method, token string, arguments,
 	if err != nil {
 		return err
 	}
-	return s.send(ctx, method, token, "application/json; charset=utf-8", payload, result)
+	_, err = s.send(ctx, method, token, "application/json; charset=utf-8", payload, result)
+	return err
 }
 
-// send makes one Web API call and decodes Slack's answer into result. It
-// returns a *slackRefusal or a *slackRateLimit when Slack gave one of those
-// answers, and another error when Slack gave none.
-func (s *slackClient) send(ctx context.Context, method, token, contentType string, payload []byte, result any) error {
+// send makes one Web API call, decodes Slack's answer into result and returns
+// the answer's header. Its error is a *slackRefusal or a *slackRateLimit when
+// Slack gave one of those answers, and another error when Slack gave none.
+func (s *slackClient) send(ctx context.Context, method, token, contentType string, payload []byte, result any) (http.Header, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, s.baseURL+method, bytes.NewReader(payload))
 	if err != nil {
-		return fmt.Errorf("calling %s: %w", method, err)
+		return nil, fmt.Errorf("calling %s: %w", method, err)
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Content-Type", contentType)
 	response, err := s.http.Do(request)
 	if err != nil {
-		return noSlackAnswer(method, err)
+		return nil, noSlackAnswer(method, err)
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode == http.StatusTooManyRequests {
-		return &slackRateLimit{retryAfter(response.Header.Get("Retry-After"))}
+		return nil, &slackRateLimit{retryAfter(response.Header.Get("Retry-After"))}
 	}
 	body, err := io.ReadAll(response.Body)
 	if err != nil {
-		return noSlackAnswer(method, err)
+		return nil, noSlackAnswer(method, err)
 	}
 	var envelope struct {
 		OK    *bool  `json:"ok"`
 		Error string `json:"error"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil || envelope.OK == nil {
-		return fmt.Errorf("answer to %s, with HTTP status %d, is not Slack's JSON", method, response.StatusCode)
+		return nil, fmt.Errorf("answer to %s, with HTTP status %d, is not Slack's JSON", method, response.StatusCode)
 	}
 	if !*envelope.OK {
-		return &slackRefusal{envelope.Error}
+		return nil, &slackRefusal{envelope.Error}
 	}
 	if err := json.Unmarshal(body, result); err != nil {
-		return fmt.Errorf("answer to %s is not Slack's JSON", method)
+		return nil, fmt.Errorf("answer to %s is not Slack's JSON", method)
 	}
-	return nil
+	return response.Header, nil
 }
 
 func noSlackAnswer(method string, err error) error {

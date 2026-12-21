@@ -27,7 +27,8 @@ func runTest(args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("posting the test message: %w", err)
 	}
-	reply, err := client.firstReply(route{workspace: to.workspace, channel: posted.Channel}, posted.TS)
+	to.channel = posted.Channel
+	reply, err := client.firstReply(to, posted.TS)
 	if err != nil {
 		return fmt.Errorf("waiting for a reply: %w", err)
 	}

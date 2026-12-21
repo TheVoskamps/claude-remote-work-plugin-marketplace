@@ -64,8 +64,8 @@ func newRouteFlagSet(name string) *flag.FlagSet {
 	return flags
 }
 
-// findRoute returns the route of the repository that --repo names, or without
-// it of the current checkout's.
+// findRoute returns the approved route of the repository that --repo names, or
+// without it of the current checkout's.
 func findRoute(flags *flag.FlagSet) (route, error) {
 	var repo repository
 	var err error
@@ -74,7 +74,7 @@ func findRoute(flags *flag.FlagSet) (route, error) {
 	if repoGiven {
 		repo, err = parseRepoArgument(flags.Lookup(repoFlag).Value.String())
 	} else {
-		repo, err = originRepository()
+		repo, err = originRepository("")
 	}
 	if err != nil {
 		return route{}, err
@@ -83,24 +83,28 @@ func findRoute(flags *flag.FlagSet) (route, error) {
 	if err != nil {
 		return route{}, err
 	}
-	return loaded.routeFor(repo)
+	found, err := loaded.routeFor(repo)
+	if err == nil && !found.isApproved() {
+		err = fmt.Errorf("the channel of route `%s` is not approved; %s", found.key, askForDialog)
+	}
+	return found, err
 }
 
 func parseRepoArgument(argument string) (repository, error) {
 	match := repoArgumentPattern.FindStringSubmatch(argument)
 	if match == nil {
-		return repository{}, fmt.Errorf("--repo is %q, not <host>/<owner>/<repo>", argument)
+		return repository{}, fmt.Errorf("`repo` is %q, not <host>/<owner>/<repo>", argument)
 	}
 	return repository{match[1], match[2], match[3]}, nil
 }
 
-// originRepository returns the repository the current checkout's `origin`
-// remote names.
-func originRepository() (repository, error) {
-	if _, err := git("rev-parse", "--git-dir"); err != nil {
-		return repository{}, fmt.Errorf("finding the repository without --repo needs a git checkout: %w", err)
+// originRepository returns the repository that the `origin` remote of the
+// checkout at dir names. An empty dir is the working directory.
+func originRepository(dir string) (repository, error) {
+	if _, err := git(dir, "rev-parse", "--git-dir"); err != nil {
+		return repository{}, fmt.Errorf("finding the repository without `repo` needs a git checkout: %w", err)
 	}
-	remote, err := git("remote", "get-url", "origin")
+	remote, err := git(dir, "remote", "get-url", "origin")
 	if err != nil {
 		return repository{}, fmt.Errorf("the checkout has no usable `origin` remote: %w", err)
 	}
@@ -119,9 +123,12 @@ func parseRemote(remote string) (repository, error) {
 		"ssh://git@<host>/<owner>/<repo> and https://<host>/<owner>/<repo>")
 }
 
-// git runs a git command and returns its output. Its error carries git's own.
-func git(args ...string) (string, error) {
-	output, err := exec.Command("git", args...).Output() //nolint:gosec // G204: every caller passes literals.
+// git runs a git command in dir, or in the working directory when dir is empty,
+// and returns its output. Its error carries git's own.
+func git(dir string, args ...string) (string, error) {
+	command := exec.Command("git", args...) //nolint:gosec // G204: every caller passes literals.
+	command.Dir = dir
+	output, err := command.Output()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		return "", errors.New(strings.TrimSpace(string(exit.Stderr)))
