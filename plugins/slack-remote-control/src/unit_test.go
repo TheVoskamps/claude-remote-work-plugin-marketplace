@@ -5,10 +5,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestParseConfig(t *testing.T) {
@@ -50,6 +53,32 @@ func TestConfigDefaults(t *testing.T) {
 	}
 	if slackTimeout != 10*time.Second || hubWait != 15*time.Second || formTimeout != time.Hour {
 		t.Error("a timeout has another default than specified")
+	}
+	if pingInterval != 30*time.Second || pingTimeout != 10*time.Second {
+		t.Error("the pings have other times than specified")
+	}
+}
+
+func TestBackoff(t *testing.T) {
+	var retry backoff
+	for i, want := range []time.Duration{1, 2, 4, 8, 16, 32, 60, 60, 60} {
+		if got := retry.next(&slackRefusal{"fatal_error"}); got != want*time.Second {
+			t.Errorf("wait %d is %s; want %ds", i, got, want)
+		}
+	}
+	if got := retry.next(&slackRateLimit{7 * time.Second}); got != 7*time.Second {
+		t.Errorf("a rate limit of 7s waits %s", got)
+	}
+}
+
+func TestCompareTS(t *testing.T) {
+	ordered := []string{"9.000002", "10.000001", "10.000010", "1700000000.000000", "1700000000.000001"}
+	for i, a := range ordered {
+		for j, b := range ordered {
+			if got := compareTS(a, b); (got < 0) != (i < j) || (got > 0) != (i > j) {
+				t.Errorf("comparing %s with %s gives %d", a, b, got)
+			}
+		}
 	}
 }
 
@@ -277,11 +306,34 @@ func TestAppLinkCarriesTheShippedManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	link, err := url.Parse(appLink(string(manifest)))
-	if err != nil {
-		t.Fatal(err)
+	parse := func(text string) map[string]any {
+		t.Helper()
+		var parsed map[string]any
+		if err := yaml.Unmarshal([]byte(text), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		return parsed
 	}
-	if link.Host != "api.slack.com" || link.Query().Get("new_app") != "1" || link.Query().Get("manifest_yaml") != string(manifest) {
-		t.Errorf("the link is %s", link)
+	for _, name := range []string{"Claude Code (mac)", "true", `a: "b" # 'c'`, strings.Repeat("é", 35)} {
+		text, err := appLink(manifest, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		link, err := url.Parse(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := parse(string(manifest))
+		want["display_information"].(map[string]any)["name"] = name
+		want["features"].(map[string]any)["bot_user"].(map[string]any)["display_name"] = name
+		got := parse(link.Query().Get("manifest_yaml"))
+		if link.Host != "api.slack.com" || link.Query().Get("new_app") != "1" || !reflect.DeepEqual(got, want) {
+			t.Errorf("the link for %q is %s", name, link)
+		}
+	}
+	for name, says := range map[string]string{"": "empty", strings.Repeat("é", 36): "36 characters"} {
+		if link, err := appLink(manifest, name); link != "" || err == nil || !strings.Contains(err.Error(), says) {
+			t.Errorf("the name %q gives %q, %v", name, link, err)
+		}
 	}
 }

@@ -19,17 +19,22 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 // The tests run this test binary as slack-remote-control: with asProgramEnv
 // set, TestMain runs the program. The other variables replace the program's
-// version and timeouts.
+// version, timeouts and intervals.
 const (
 	asProgramEnv    = "SLACK_REMOTE_CONTROL_TEST_PROGRAM"
 	versionEnv      = "SLACK_REMOTE_CONTROL_TEST_VERSION"
 	slackTimeoutEnv = "SLACK_REMOTE_CONTROL_TEST_SLACK_TIMEOUT"
 	hubWaitEnv      = "SLACK_REMOTE_CONTROL_TEST_HUB_WAIT"
 	formTimeoutEnv  = "SLACK_REMOTE_CONTROL_TEST_FORM_TIMEOUT"
+	retryWaitEnv    = "SLACK_REMOTE_CONTROL_TEST_RETRY_WAIT"
+	pingIntervalEnv = "SLACK_REMOTE_CONTROL_TEST_PING_INTERVAL"
+	pingTimeoutEnv  = "SLACK_REMOTE_CONTROL_TEST_PING_TIMEOUT"
 )
 
 func TestMain(m *testing.M) {
@@ -41,6 +46,7 @@ func TestMain(m *testing.M) {
 	}
 	for name, target := range map[string]*time.Duration{
 		slackTimeoutEnv: &slackTimeout, hubWaitEnv: &hubWait, formTimeoutEnv: &formTimeout,
+		retryWaitEnv: &retryWait, pingIntervalEnv: &pingInterval, pingTimeoutEnv: &pingTimeout,
 	} {
 		if set, err := time.ParseDuration(os.Getenv(name)); err == nil {
 			*target = set
@@ -76,24 +82,39 @@ type slackAnswer struct {
 }
 
 // slackStub stands in for Slack. It refuses a token that contains "bad", and
-// names the workspace after the last dash of a bot token.
+// names the workspace after the last dash of a token.
 type slackStub struct {
 	*httptest.Server
 	mu     sync.Mutex
 	calls  []slackCall
 	answer func(slackCall) slackAnswer // runs before the default answer
+
+	messages map[string][]string // each channel's messages as JSON, oldest first
+	sockets  map[*websocket.Conn]string
+	noHello  bool // a new socket gets no hello
+	noPong   bool // pings get no answer
+	sent     int  // envelopes sent
+	acks     []string
 }
 
 func newSlackStub(t *testing.T) *slackStub {
-	stub := &slackStub{}
+	stub := &slackStub{messages: map[string][]string{}, sockets: map[*websocket.Conn]string{}}
 	stub.Server = httptest.NewServer(stub)
 	t.Cleanup(stub.Close)
 	return stub
 }
 
 func (s *slackStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if team, found := strings.CutPrefix(r.URL.Path, "/socket/"); found {
+		s.serveSocket(w, r, team)
+		return
+	}
 	var arguments struct{ Channel, Text string }
-	_ = json.NewDecoder(r.Body).Decode(&arguments)
+	if strings.HasSuffix(r.URL.Path, "/conversations.replies") {
+		arguments.Channel = r.PostFormValue("channel") // empty with a JSON body
+	} else {
+		_ = json.NewDecoder(r.Body).Decode(&arguments)
+	}
 	call := slackCall{
 		strings.TrimPrefix(r.URL.Path, "/api/"), strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "),
 		arguments.Channel, arguments.Text,
@@ -114,6 +135,12 @@ func (s *slackStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	team := call.token[strings.LastIndex(call.token, "-")+1:]
 	body := map[string]any{"ok": true, "team_id": team, "team": "Team " + team, "channel": call.channel, "ts": strconv.Itoa(count) + ".0"}
+	switch call.method {
+	case "apps.connections.open":
+		body["url"] = "ws" + strings.TrimPrefix(s.URL, "http") + "/socket/" + team + "?ticket=" + call.token
+	case "conversations.replies":
+		body = s.page(call.channel, r.PostFormValue("ts"), r.PostFormValue("cursor"))
+	}
 	if strings.Contains(call.token, "bad") {
 		body = map[string]any{"ok": false, "error": "invalid_auth"}
 	}
@@ -121,7 +148,126 @@ func (s *slackStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, given.body)
 		return
 	}
-	_ = json.NewEncoder(w).Encode(body)
+	_, _ = io.WriteString(w, plainJSON(body))
+}
+
+// plainJSON encodes value and keeps the stub's messages as they are, which
+// json.Marshal would escape for HTML.
+func plainJSON(value any) string {
+	var text strings.Builder
+	encoder := json.NewEncoder(&text)
+	encoder.SetEscapeHTML(false)
+	_ = encoder.Encode(value)
+	return text.String()
+}
+
+// page answers conversations.replies with two messages at a time, the root
+// message first.
+func (s *slackStub) page(channel, threadTS, cursor string) map[string]any {
+	if channel == "" || threadTS == "" {
+		return map[string]any{"ok": false, "error": "invalid_arguments"}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	thread := []json.RawMessage{json.RawMessage(`{"type":"message","text":"the root","ts":"` + threadTS + `","thread_ts":"` + threadTS + `"}`)}
+	for _, message := range s.messages[channel] {
+		if strings.Contains(message, `"thread_ts": "`+threadTS+`"`) {
+			thread = append(thread, json.RawMessage(message))
+		}
+	}
+	from, _ := strconv.Atoi(cursor)
+	to := min(from+2, len(thread))
+	body := map[string]any{"ok": true, "messages": thread[from:to]}
+	if to < len(thread) {
+		body["response_metadata"] = map[string]string{"next_cursor": strconv.Itoa(to)}
+	}
+	return body
+}
+
+// serveSocket is one Socket Mode connection of a workspace.
+func (s *slackStub) serveSocket(w http.ResponseWriter, r *http.Request, team string) {
+	socket, err := websocket.Accept(w, r, &websocket.AcceptOptions{OnPingReceived: func(context.Context, []byte) bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return !s.noPong
+	}})
+	if err != nil {
+		return
+	}
+	defer socket.CloseNow()
+	s.mu.Lock()
+	s.sockets[socket] = team
+	noHello := s.noHello
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.sockets, socket)
+	}()
+	if !noHello {
+		socket.Write(context.Background(), websocket.MessageText, []byte(`{"type":"hello"}`))
+	}
+	for {
+		_, data, err := socket.Read(context.Background())
+		if err != nil {
+			return
+		}
+		var ack struct {
+			ID string `json:"envelope_id"`
+		}
+		_ = json.Unmarshal(data, &ack)
+		s.mu.Lock()
+		s.acks = append(s.acks, ack.ID)
+		s.mu.Unlock()
+	}
+}
+
+// change runs a change to the stub's fields under its lock.
+func (s *slackStub) change(change func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	change()
+}
+
+// socketsOf returns a workspace's open connections.
+func (s *slackStub) socketsOf(team string) []*websocket.Conn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var open []*websocket.Conn
+	for socket, of := range s.sockets {
+		if of == team {
+			open = append(open, socket)
+		}
+	}
+	return open
+}
+
+func (s *slackStub) sendAll(team, text string) {
+	for _, socket := range s.socketsOf(team) {
+		socket.Write(context.Background(), websocket.MessageText, []byte(text))
+	}
+}
+
+// deliver sends a message to a workspace's connections as an event.
+func (s *slackStub) deliver(team, message string) {
+	s.mu.Lock()
+	s.sent++
+	id := "envelope-" + strconv.Itoa(s.sent)
+	s.mu.Unlock()
+	s.sendAll(team, `{"type":"events_api","envelope_id":"`+id+`","payload":{"team_id":"`+team+`","event":`+message+`}}`)
+}
+
+// say stores a message in a channel's history and delivers it.
+func (s *slackStub) say(team, channel, message string) {
+	s.change(func() { s.messages[channel] = append(s.messages[channel], message) })
+	s.deliver(team, message)
+}
+
+// reply is a reply a person makes. Its odd spacing and key are for checks that
+// the hub passes it on as it is.
+func reply(channel, threadTS, ts, text string, more ...string) string {
+	return `{"type": "message",  "channel": "` + channel + `", "thread_ts": "` + threadTS + `", "ts": "` + ts +
+		`", "text": "` + text + `", "odd": [1.50, "<&>"]` + strings.Join(more, "") + `}`
 }
 
 func (s *slackStub) setAnswer(answer func(slackCall) slackAnswer) {
@@ -170,7 +316,7 @@ func newWorld(t *testing.T) *world {
 	w.environ = append(os.Environ(),
 		asProgramEnv+"=1", "HOME="+root, "XDG_CONFIG_HOME="+filepath.Join(root, "c"),
 		"XDG_STATE_HOME="+filepath.Join(root, "s"), slackAPIEnv+"="+w.slack.URL+"/api",
-		"GIT_CEILING_DIRECTORIES="+filepath.Dir(root))
+		"GIT_CEILING_DIRECTORIES="+filepath.Dir(root), retryWaitEnv+"=20ms")
 	for _, dir := range []string{w.state, filepath.Join(root, "c", programName)} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
@@ -326,7 +472,7 @@ func clientOver(connection net.Conn) *http.Client {
 }
 
 func postBody(workspace, channel, text string) string {
-	body, _ := json.Marshal(hubRequest{opPost, workspace, channel, text})
+	body, _ := json.Marshal(hubRequest{Op: opPost, Workspace: workspace, Channel: channel, Text: text})
 	return string(body)
 }
 

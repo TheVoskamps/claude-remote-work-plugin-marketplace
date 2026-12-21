@@ -45,8 +45,9 @@ type hub struct {
 	drainOnce sync.Once
 
 	mu             sync.Mutex
-	lastLeft       *sync.Cond      // signalled when no request is open
-	checked        map[string]bool // the workspaces whose pair Slack accepted
+	lastLeft       *sync.Cond          // signalled when no request is open
+	checked        map[string]bool     // the workspaces whose pair Slack accepted
+	openings       map[string]*opening // by workspace; nil while nothing connects
 	draining       bool
 	open           int // open requests
 	connections    int
@@ -147,6 +148,7 @@ func newHub(listener net.Listener, logger *log.Logger) *hub {
 		log:      logger,
 		listener: listener,
 		checked:  map[string]bool{},
+		openings: map[string]*opening{},
 	}
 	h.lastLeft = sync.NewCond(&h.mu)
 	h.drained, h.drain = context.WithCancel(context.Background())
@@ -190,7 +192,8 @@ func (h *hub) serve() {
 }
 
 // beginDrain makes the hub refuse new work, give up what Slack has not been
-// sent yet, and exit. Only its first call has an effect.
+// sent yet, close its Slack connections, end its streams, and exit. Only its
+// first call has an effect.
 func (h *hub) beginDrain(reason string) {
 	h.mu.Lock()
 	h.draining = true
@@ -289,6 +292,10 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, posted)
 	case opRestart:
 		h.restart(w)
+	case opSubscribe:
+		if failure := h.subscribe(w, r.Context(), request); failure != nil {
+			h.fail(w, r, failure)
+		}
 	}
 }
 
@@ -331,10 +338,12 @@ func readHubRequest(w http.ResponseWriter, r *http.Request) (*hubRequest, *wireE
 	case "", opRestart:
 	case opPost:
 		required["workspace"], required["channel"], required["text"] = request.Workspace, request.Channel, request.Text
+	case opSubscribe:
+		required["workspace"], required["channel"], required["thread_ts"] = request.Workspace, request.Channel, request.ThreadTS
 	default:
 		return nil, &wireError{codeUnknownOp, fmt.Sprintf("the hub has no operation %q", request.Op)}
 	}
-	for _, name := range []string{"op", "workspace", "channel", "text"} {
+	for _, name := range []string{"op", "workspace", "channel", "text", "thread_ts"} {
 		if value, needed := required[name]; needed && value == "" {
 			return nil, &wireError{codeBadRequest, fmt.Sprintf("the argument %q is missing", name)}
 		}
@@ -342,7 +351,7 @@ func readHubRequest(w http.ResponseWriter, r *http.Request) (*hubRequest, *wireE
 	return &request, nil
 }
 
-var errSendAgain = &wireError{codeSendAgain, "the hub is restarting and did not send the post; send it again"}
+var errSendAgain = &wireError{codeSendAgain, "the hub is restarting and did not carry out the request; send it again"}
 
 func (h *hub) fail(w http.ResponseWriter, r *http.Request, failure *wireError) {
 	switch failure.Code {
@@ -416,7 +425,8 @@ func (h *hub) sendOnce(ctx context.Context, request *hubRequest) (*slackMessage,
 	return &posted, nil
 }
 
-// describe turns the error of a post into the answer to its client.
+// describe turns the error of a post or a subscribe into the answer to its
+// client. A refusal that is not yet a *wireError is a post's.
 func (h *hub) describe(request *hubRequest, err error) *wireError {
 	if err == nil {
 		return nil
@@ -434,42 +444,79 @@ func (h *hub) describe(request *hubRequest, err error) *wireError {
 	return known
 }
 
-// checkedPair returns a workspace's pair once Slack has accepted both tokens.
-// It asks Slack again after every check that did not pass.
-func (h *hub) checkedPair(ctx context.Context, workspace string) (tokenPair, error) {
+func (h *hub) storedPair(workspace string) (tokenPair, error) {
 	pair, stored := h.tokens[workspace]
 	if !stored {
 		return pair, &wireError{codeNoTokens, fmt.Sprintf("no tokens are stored for workspace %s", workspace)}
+	}
+	return pair, nil
+}
+
+// checkedPair returns a workspace's pair once Slack has accepted both tokens.
+// It asks Slack again after every check that did not pass.
+func (h *hub) checkedPair(ctx context.Context, workspace string) (tokenPair, error) {
+	pair, err := h.storedPair(workspace)
+	if err != nil {
+		return pair, err
 	}
 	endTurn, err := h.checks.take(ctx, workspace)
 	if err != nil {
 		return pair, err
 	}
 	defer endTurn()
-	h.mu.Lock()
-	checked := h.checked[workspace]
-	h.mu.Unlock()
-	if checked {
+	if h.isChecked(workspace) {
 		return pair, nil
 	}
-
-	if _, err := h.slack.authTest(ctx, pair.Bot); err != nil {
-		return pair, pairError(workspace, "bot", err)
-	}
-	if err := h.slack.connectionsOpen(ctx, pair.App); err != nil {
-		return pair, pairError(workspace, "app-level", err)
-	}
-	h.mu.Lock()
-	h.checked[workspace] = true
-	h.mu.Unlock()
-	h.log.Printf("workspace %q: Slack accepted the tokens", workspace)
-	return pair, nil
+	_, err = h.checkPair(ctx, workspace, pair)
+	return pair, pairError(workspace, err)
 }
 
-func pairError(workspace, token string, err error) error {
+func (h *hub) isChecked(workspace string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.checked[workspace]
+}
+
+// checkPair has Slack check the pair, and returns the URL of a Socket Mode
+// connection, which the check gives. It skips the bot token once Slack has
+// accepted the pair. The caller has the workspace's turn in h.checks.
+func (h *hub) checkPair(ctx context.Context, workspace string, pair tokenPair) (string, error) {
+	checked := h.isChecked(workspace)
+	if !checked {
+		if _, err := h.slack.authTest(ctx, pair.Bot); err != nil {
+			return "", &tokenFailure{"bot", err}
+		}
+	}
+	address, err := h.slack.connectionsOpen(ctx, pair.App)
+	if err != nil {
+		return "", &tokenFailure{"app-level", err}
+	}
+	if !checked {
+		h.mu.Lock()
+		h.checked[workspace] = true
+		h.mu.Unlock()
+		h.log.Printf("workspace %q: Slack accepted the tokens", workspace)
+	}
+	return address, nil
+}
+
+// tokenFailure is the error of a Slack call, with the token of a pair it used.
+type tokenFailure struct {
+	token string
+	err   error
+}
+
+func (f *tokenFailure) Error() string { return f.err.Error() }
+
+func (f *tokenFailure) Unwrap() error { return f.err }
+
+// pairError turns a *tokenFailure in which Slack refused the token into the
+// answer to a client, and returns any other error as it is.
+func pairError(workspace string, err error) error {
+	var failure *tokenFailure
 	var refusal *slackRefusal
-	if !errors.As(err, &refusal) {
+	if !errors.As(err, &failure) || !errors.As(err, &refusal) {
 		return err
 	}
-	return &wireError{codeTokensRefused, fmt.Sprintf("Slack refused the %s token of workspace %s: %s", token, workspace, refusal.reason)}
+	return &wireError{codeTokensRefused, fmt.Sprintf("Slack refused the %s token of workspace %s: %s", failure.token, workspace, refusal.reason)}
 }

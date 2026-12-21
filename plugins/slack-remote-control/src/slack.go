@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -24,6 +26,57 @@ type slackRateLimit struct{ retryAfter time.Duration }
 
 func (l *slackRateLimit) Error() string {
 	return fmt.Sprintf("Slack asks to wait %s before the next call", l.retryAfter)
+}
+
+// temporary reports whether a failed Slack call may succeed when it is made
+// again: Slack gave no usable answer, or an error that names a passing trouble.
+func temporary(err error) bool {
+	var refusal *slackRefusal
+	if !errors.As(err, &refusal) {
+		return true
+	}
+	switch refusal.reason {
+	case "internal_error", "fatal_error", "service_unavailable", "ratelimited", "team_added_to_org":
+		return true
+	}
+	return false
+}
+
+// refusesToken reports whether a refusal is about the token of the call or the
+// account it belongs to. One about the network, the workspace as a whole, the
+// channel or the arguments is not.
+func (r *slackRefusal) refusesToken() bool {
+	switch r.reason {
+	case "not_authed", "invalid_auth", "account_inactive", "token_expired", "token_revoked",
+		"not_allowed_token_type", "missing_scope", "no_permission", "team_access_not_granted",
+		"two_factor_setup_required":
+		return true
+	}
+	return false
+}
+
+// backoff gives the waits between tries of a call that meets temporary
+// failures. Its zero value starts at retryWait.
+type backoff struct{ last time.Duration }
+
+// next returns the wait after a try that failed with err.
+func (b *backoff) next(err error) time.Duration {
+	var limit *slackRateLimit
+	if errors.As(err, &limit) {
+		return limit.retryAfter
+	}
+	b.last = min(max(2*b.last, retryWait), maxRetryWait)
+	return b.last
+}
+
+// pause waits before the next try. It returns ctx's error when ctx ends first.
+func (b *backoff) pause(ctx context.Context, err error) error {
+	select {
+	case <-time.After(b.next(err)):
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 type slackClient struct {
@@ -58,10 +111,17 @@ func (s *slackClient) authTest(ctx context.Context, botToken string) (slackTeam,
 	return team, err
 }
 
-// connectionsOpen checks an app-level token. The connection URL Slack answers
-// with goes unused.
-func (s *slackClient) connectionsOpen(ctx context.Context, appToken string) error {
-	return s.call(ctx, "apps.connections.open", appToken, struct{}{}, &struct{}{})
+// connectionsOpen checks an app-level token and returns the URL of a new Socket
+// Mode connection. The URL lets anyone connect, so it must not be logged.
+func (s *slackClient) connectionsOpen(ctx context.Context, appToken string) (string, error) {
+	var answer struct {
+		URL string `json:"url"`
+	}
+	err := s.call(ctx, "apps.connections.open", appToken, struct{}{}, &answer)
+	if err == nil && answer.URL == "" {
+		err = errors.New("answer to apps.connections.open has no URL")
+	}
+	return answer.URL, err
 }
 
 // slackMessage names a message in Slack.
@@ -77,20 +137,94 @@ func (s *slackClient) postMessage(ctx context.Context, botToken, channel, text s
 	return posted, err
 }
 
-// call makes one Web API call and decodes Slack's answer into result. It
-// returns a *slackRefusal or a *slackRateLimit when Slack gave one of those
-// answers, and another error when Slack gave none.
+// threadMessage is a message as Slack describes it, in a thread's history or in
+// an event.
+type threadMessage struct {
+	Type     string `json:"type"`
+	Subtype  string `json:"subtype"`
+	BotID    string `json:"bot_id"`
+	Channel  string `json:"channel"` // only an event has it
+	ThreadTS string `json:"thread_ts"`
+	TS       string `json:"ts"`
+
+	line []byte // the whole object as JSON without line breaks
+}
+
+func (m *threadMessage) UnmarshalJSON(data []byte) error {
+	type fields threadMessage
+	if err := json.Unmarshal(data, (*fields)(m)); err != nil {
+		return err
+	}
+	var line bytes.Buffer
+	if err := json.Compact(&line, data); err != nil {
+		return err
+	}
+	m.line = line.Bytes()
+	return nil
+}
+
+// isPersonsReply reports whether the message is a reply a person made in the
+// thread with the root message threadTS.
+func (m *threadMessage) isPersonsReply(threadTS string) bool {
+	if m.Type != "message" || m.BotID != "" || m.ThreadTS != threadTS || m.TS == threadTS {
+		return false
+	}
+	switch m.Subtype {
+	case "", "file_share", "thread_broadcast":
+		return true
+	}
+	return false
+}
+
+// compareTS orders two of Slack's message times, which have a fraction of fixed
+// length.
+func compareTS(a, b string) int {
+	aSeconds, aFraction, _ := strings.Cut(a, ".")
+	bSeconds, bFraction, _ := strings.Cut(b, ".")
+	return cmp.Or(
+		cmp.Compare(len(aSeconds), len(bSeconds)),
+		strings.Compare(aSeconds, bSeconds),
+		strings.Compare(aFraction, bFraction),
+	)
+}
+
+// threadPage returns one page of a thread, its root message included, and the
+// cursor of the next page, which is empty after the last one.
+func (s *slackClient) threadPage(ctx context.Context, botToken, channel, threadTS, cursor string) ([]threadMessage, string, error) {
+	var page struct {
+		Messages []threadMessage `json:"messages"`
+		Metadata struct {
+			NextCursor string `json:"next_cursor"`
+		} `json:"response_metadata"`
+	}
+	// Slack ignores a JSON body for this method.
+	arguments := url.Values{"channel": {channel}, "ts": {threadTS}}
+	if cursor != "" {
+		arguments.Set("cursor", cursor)
+	}
+	err := s.send(ctx, "conversations.replies", botToken, "application/x-www-form-urlencoded", []byte(arguments.Encode()), &page)
+	return page.Messages, page.Metadata.NextCursor, err
+}
+
+// call makes one Web API call with JSON arguments, as send does.
 func (s *slackClient) call(ctx context.Context, method, token string, arguments, result any) error {
 	payload, err := json.Marshal(arguments)
 	if err != nil {
 		return err
 	}
+	return s.send(ctx, method, token, "application/json; charset=utf-8", payload, result)
+}
+
+// send makes one Web API call and decodes Slack's answer into result. It
+// returns a *slackRefusal or a *slackRateLimit when Slack gave one of those
+// answers, and another error when Slack gave none.
+func (s *slackClient) send(ctx context.Context, method, token, contentType string, payload []byte, result any) error {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, s.baseURL+method, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("calling %s: %w", method, err)
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
-	request.Header.Set("Content-Type", "application/json; charset=utf-8")
+	request.Header.Set("Content-Type", contentType)
 	response, err := s.http.Do(request)
 	if err != nil {
 		return noSlackAnswer(method, err)

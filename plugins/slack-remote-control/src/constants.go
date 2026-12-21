@@ -27,8 +27,9 @@ const (
 	// whose version is not its own.
 	protocolHeader = "Slack-Remote-Control-Protocol"
 
-	opPost    = "post"
-	opRestart = "restart"
+	opPost      = "post"
+	opRestart   = "restart"
+	opSubscribe = "subscribe"
 
 	// hubReady is the line a hub writes to the client that started it once
 	// its socket accepts requests.
@@ -43,6 +44,16 @@ var (
 	version = "0.0.0-dev"
 
 	slackTimeout = 10 * time.Second
+
+	// retryWait is the wait after the first temporary failure of a Slack call.
+	// It doubles with every further one, up to maxRetryWait.
+	retryWait    = time.Second
+	maxRetryWait = time.Minute
+
+	// A Socket Mode connection gets a ping every pingInterval, and counts as
+	// dropped when one is not answered within pingTimeout.
+	pingInterval = 30 * time.Second
+	pingTimeout  = 10 * time.Second
 
 	// hubWait caps how long a client looks for a hub. It is longer than
 	// slackTimeout, which a restarting hub can spend on its last Slack call.

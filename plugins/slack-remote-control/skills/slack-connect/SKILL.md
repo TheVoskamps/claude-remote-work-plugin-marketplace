@@ -15,16 +15,24 @@ conversation. Never write `config.yml`: the person edits it.
 
 ## 1. Create the Slack app
 
-Run this and give the person the link it prints:
+Each machine needs an app of its own in the workspace, and a virtual
+machine's guest is a machine apart from its host. A workspace that
+already has an app for this machine needs no second one: the person
+opens it at <https://api.slack.com/apps> and tells you its name. Never
+use another machine's app: replies would go missing without an error.
+
+Otherwise ask the person for the new app's name. Suggest
+`Claude Code (<host>)`, where `<host>` is what `hostname -s` prints, cut
+so that the whole name has at most 35 characters. Run this with the name
+they choose and give them the link it prints:
 
 ```bash
-slack-remote-control app-link
+slack-remote-control app-link "<name>"
 ```
 
 Ask them to open it, pick the workspace, and create the app. Then they
 install it: **Install App** in the app's settings, **Install to
-Workspace**, **Allow**. A workspace that already has their app needs no
-second one; they open it at <https://api.slack.com/apps>.
+Workspace**, **Allow**.
 
 ## 2. Store the tokens
 
@@ -76,8 +84,8 @@ one. Wait until the person says the file is saved.
 
 ## 4. Invite the app
 
-Ask the person to send `/invite @Claude Code` in the channel. The app
-cannot post to a channel it is not in.
+Ask the person to send `/invite @<name>` in the channel, with the app's
+name from step 1. The app cannot post to a channel it is not in.
 
 ## 5. Post a test message
 

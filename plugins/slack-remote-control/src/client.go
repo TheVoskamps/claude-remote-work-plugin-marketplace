@@ -26,6 +26,10 @@ var (
 	errNoHub = errors.New("no hub is running")
 	// errNotTaken means that a hub went away before it took the request.
 	errNotTaken = errors.New("the hub went away before it took the request")
+	// errNoAnswer means that a hub went away after it took the request.
+	errNoAnswer = errors.New("the hub went away before it answered, so the request may or may not have been carried out")
+	// errStreamEnded means that a stream ended before the awaited event.
+	errStreamEnded = errors.New("the hub ended the stream")
 )
 
 // hubClient sends requests to the hub on the state directory's socket.
@@ -56,31 +60,64 @@ func newHubClient(dir string) *hubClient {
 func (c *hubClient) post(to route, text string) (slackMessage, error) {
 	var posted slackMessage
 	request := hubRequest{Op: opPost, Workspace: to.workspace, Channel: to.channel, Text: text}
+	err := c.persist(request, decodeInto(&posted), isSendAgain)
+	return posted, err
+}
+
+// firstReply waits for the first reply a person makes in a thread and returns
+// its text. It subscribes again each time its stream ends before that.
+func (c *hubClient) firstReply(to route, threadTS string) (string, error) {
+	var text string
+	request := hubRequest{Op: opSubscribe, Workspace: to.workspace, Channel: to.channel, ThreadTS: threadTS}
+	read := func(body io.Reader) error {
+		var reply struct {
+			Text string `json:"text"`
+		}
+		if err := readEvent(body, &reply); err != nil {
+			return err
+		}
+		text = reply.Text
+		return nil
+	}
+	err := c.persist(request, read, func(err error) bool {
+		return isSendAgain(err) || errors.Is(err, errNoAnswer) || errors.Is(err, errStreamEnded)
+	})
+	return text, err
+}
+
+func isSendAgain(err error) bool {
+	var failure *wireError
+	return errors.As(err, &failure) && failure.Code == codeSendAgain
+}
+
+// persist sends a request until a hub has carried it out, starting a hub when
+// there is none. It sends a request that a hub took again only after an error
+// for which again returns true.
+func (c *hubClient) persist(request hubRequest, read func(io.Reader) error, again func(error) bool) error {
 	deadline := time.Now().Add(hubWait)
 	for {
-		err := c.send(request, deadline, &posted)
-		var failure *wireError
+		err := c.send(request, deadline, read)
 		switch {
 		case err == nil:
-			return posted, nil
+			return nil
 		case errors.Is(err, errNoHub):
 			started, err := c.startHub(deadline)
 			if err != nil {
-				return posted, err
+				return err
 			}
 			if started {
 				continue
 			}
 		case errors.Is(err, errNotTaken):
-		case errors.As(err, &failure) && failure.Code == codeSendAgain:
-			// The post may have been queued for any length of time, so the
+		case again(err):
+			// The hub may have held the request for any length of time, so the
 			// wait for the next hub starts here.
 			deadline = time.Now().Add(hubWait)
 		default:
-			return posted, err
+			return err
 		}
 		if err := pauseForHub(deadline); err != nil {
-			return posted, err
+			return err
 		}
 	}
 }
@@ -90,12 +127,11 @@ func (c *hubClient) post(to route, text string) (slackMessage, error) {
 func (c *hubClient) restart() error {
 	deadline := time.Now().Add(hubWait)
 	for {
-		err := c.send(hubRequest{Op: opRestart}, deadline, &struct{}{})
-		var failure *wireError
+		err := c.send(hubRequest{Op: opRestart}, deadline, decodeInto(&struct{}{}))
 		switch {
 		case errors.Is(err, errNoHub):
 			return nil
-		case errors.As(err, &failure) && failure.Code == codeSendAgain:
+		case isSendAgain(err):
 			return nil // The hub is already draining.
 		case !errors.Is(err, errNotTaken):
 			return err
@@ -118,10 +154,12 @@ func errHubWait() error {
 	return fmt.Errorf("no hub took the request within %s", hubWait)
 }
 
-// send makes one request. A hub must take it before deadline; its answer may
-// take any time. The error is errNoHub or errNotTaken when the hub did not get
-// the request, and a *wireError when the hub answered with a failure.
-func (c *hubClient) send(request hubRequest, deadline time.Time, result any) error {
+// send makes one request and calls read with the body of a 200 answer. A hub must
+// take the request before deadline; its answer may take any time. The error is
+// errNoHub or errNotTaken when the hub did not get the request, wraps
+// errNoAnswer when a hub took it and went away, is a *wireError when the hub
+// answered with a failure, and is otherwise read's own.
+func (c *hubClient) send(request hubRequest, deadline time.Time, read func(io.Reader) error) error {
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return err
@@ -149,15 +187,18 @@ func (c *hubClient) send(request hubRequest, deadline time.Time, result any) err
 	response, err := c.http.Do(httpRequest)
 	if err == nil {
 		defer func() { _ = response.Body.Close() }()
+		if response.StatusCode == http.StatusOK {
+			return read(response.Body)
+		}
 		var body []byte
 		if body, err = io.ReadAll(response.Body); err == nil {
-			return readAnswer(response, body, result)
+			return readFailure(response, body)
 		}
 	}
 	var dial *net.OpError
 	switch {
 	case taken.Load():
-		return fmt.Errorf("the hub went away before it answered, so the request may or may not have been carried out: %w", err)
+		return fmt.Errorf("%w: %w", errNoAnswer, err)
 	case ctx.Err() != nil:
 		return errHubWait()
 	case errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.ECONNREFUSED):
@@ -170,13 +211,45 @@ func (c *hubClient) send(request hubRequest, deadline time.Time, result any) err
 	return errNotTaken
 }
 
-func readAnswer(response *http.Response, body []byte, result any) error {
-	if response.StatusCode == http.StatusOK {
-		if err := json.Unmarshal(body, result); err != nil {
+// decodeInto returns a reader for send that decodes a JSON answer into result.
+func decodeInto(result any) func(io.Reader) error {
+	return func(body io.Reader) error {
+		data, err := io.ReadAll(body)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errNoAnswer, err)
+		}
+		if err := json.Unmarshal(data, result); err != nil {
 			return fmt.Errorf("reading the hub's answer: %w", err)
 		}
 		return nil
 	}
+}
+
+// readEvent decodes the data of a stream's next event into result. Its error is
+// errStreamEnded when the stream ends before the event is complete. It may read
+// past the event, so a stream gives up only one event this way.
+func readEvent(stream io.Reader, result any) error {
+	lines := bufio.NewReader(stream)
+	var data string
+	for {
+		line, err := lines.ReadString('\n')
+		if err != nil {
+			return errStreamEnded
+		}
+		if line == "\n" {
+			break
+		}
+		if value, found := strings.CutPrefix(line, "data: "); found {
+			data = value
+		}
+	}
+	if err := json.Unmarshal([]byte(data), result); err != nil {
+		return fmt.Errorf("reading an event from the hub: %w", err)
+	}
+	return nil
+}
+
+func readFailure(response *http.Response, body []byte) error {
 	var failed errorBody
 	if err := json.Unmarshal(body, &failed); err != nil || failed.Error == nil {
 		return fmt.Errorf("the hub answered with status %s and no error it names", response.Status)

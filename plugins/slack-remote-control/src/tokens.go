@@ -167,7 +167,7 @@ func (f *tokenForm) save(r *http.Request) formView {
 	if err != nil {
 		problems = append(problems, "The bot token failed: "+err.Error())
 	}
-	if err := f.slack.connectionsOpen(ctx, pair.App); err != nil {
+	if _, err := f.slack.connectionsOpen(ctx, pair.App); err != nil {
 		problems = append(problems, "The app-level token failed: "+err.Error())
 	}
 	if len(problems) == 0 {
