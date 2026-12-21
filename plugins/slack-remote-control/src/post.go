@@ -101,10 +101,10 @@ func parseRepoArgument(argument string) (repository, error) {
 // originRepository returns the repository that the `origin` remote of the
 // checkout at dir names. An empty dir is the working directory.
 func originRepository(dir string) (repository, error) {
-	if _, err := git(dir, "rev-parse", "--git-dir"); err != nil {
+	if _, err := outputIn(dir, exec.Command("git", "rev-parse", "--git-dir")); err != nil {
 		return repository{}, fmt.Errorf("finding the repository without `repo` needs a git checkout: %w", err)
 	}
-	remote, err := git(dir, "remote", "get-url", "origin")
+	remote, err := outputIn(dir, exec.Command("git", "remote", "get-url", "origin"))
 	if err != nil {
 		return repository{}, fmt.Errorf("the checkout has no usable `origin` remote: %w", err)
 	}
@@ -123,10 +123,10 @@ func parseRemote(remote string) (repository, error) {
 		"ssh://git@<host>/<owner>/<repo> and https://<host>/<owner>/<repo>")
 }
 
-// git runs a git command in dir, or in the working directory when dir is empty,
-// and returns its output. Its error carries git's own.
-func git(dir string, args ...string) (string, error) {
-	command := exec.Command("git", args...) //nolint:gosec // G204: every caller passes literals.
+// outputIn runs a command in dir, or in the working directory when dir is empty,
+// and returns its output. When the command exits non-zero, the error is its
+// stderr.
+func outputIn(dir string, command *exec.Cmd) (string, error) {
 	command.Dir = dir
 	output, err := command.Output()
 	var exit *exec.ExitError
