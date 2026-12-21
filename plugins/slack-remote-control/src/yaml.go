@@ -74,6 +74,7 @@ func yamlString(node *yaml.Node) (string, error) {
 // yamlField is a key with the string to set it to.
 type yamlField struct{ key, value string }
 
+// yamlQuoted matches a quoted scalar that ends on the line it starts on.
 var yamlQuoted = regexp.MustCompile(`^(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\n]|'')*')`)
 
 // yamlSet returns the document data with fields set in one of its mappings and

@@ -22,8 +22,8 @@ type claude struct {
 	called int
 }
 
-// session starts a session server in dir, with projectDir in the environment
-// when it is not empty.
+// session starts a session server in dir, with projectDir as the value of
+// projectDirEnv, even when it is empty.
 func (w *world) session(dir, projectDir string) *claude {
 	w.t.Helper()
 	command := exec.Command(os.Args[0], sessionSubcommand)

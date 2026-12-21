@@ -28,7 +28,7 @@ const (
 	// codeChannelChanged means that the channel's name or visibility is not what
 	// the request's approved record says.
 	codeChannelChanged = "channel-changed"
-	//codeSendAgain promises that the hub did not carry out the request: a post
+	// codeSendAgain promises that the hub did not carry out the request: a post
 	// did not reach Slack, and a subscribe opened no stream. It is the
 	// only code on which a client sends the request again.
 	codeSendAgain = "send-again"

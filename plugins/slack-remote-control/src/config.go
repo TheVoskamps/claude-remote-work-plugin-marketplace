@@ -165,8 +165,8 @@ func parseRoute(entry yamlEntry) (route, error) {
 }
 
 // saveApproval writes the approval of a route's channel into config.yml as it
-// is now. It fails when the route is no longer there or is about another
-// channel.
+// is now. It fails when the route is no longer there or names another workspace
+// or channel.
 func saveApproval(approved route, record channelRecord) error {
 	dir, err := stateDir()
 	if err != nil {

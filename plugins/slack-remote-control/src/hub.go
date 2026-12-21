@@ -45,7 +45,7 @@ type hub struct {
 	drainOnce sync.Once
 
 	mu             sync.Mutex
-	lastLeft       *sync.Cond          // signalled when no request is open
+	lastLeft       *sync.Cond          // signalled when open falls to 0
 	checked        map[string]bool     // the workspaces whose pair Slack accepted
 	openings       map[string]*opening // by workspace; nil while nothing connects
 	subscriptions  map[*subscription]bool
@@ -473,6 +473,8 @@ func (h *hub) sendOnce(ctx context.Context, request *hubRequest) (*slackMessage,
 	return &posted, nil
 }
 
+// checkBeforePost checks the channel. Any refusal is a slack-error, one about
+// the token included, as it is for the post itself.
 func (h *hub) checkBeforePost(ctx context.Context, request *hubRequest, pair tokenPair) error {
 	current, err := h.slack.channelInfo(ctx, pair.Bot, request.Channel)
 	var refusal *slackRefusal

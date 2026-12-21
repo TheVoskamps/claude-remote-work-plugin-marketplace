@@ -36,7 +36,7 @@ func (f *follower) pauses(says ...string) {
 	f.ends()
 }
 
-// notices returns the posts in the thread root, waiting until there are want.
+// notices returns the posts made in any thread, waiting until there are want.
 func (w *world) notices(want int) []slackCall {
 	w.t.Helper()
 	var posts []slackCall
