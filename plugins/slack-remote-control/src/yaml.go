@@ -170,8 +170,8 @@ func yamlOffset(data []byte, node *yaml.Node) (int, error) {
 
 var yamlPlain = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{N} _:-]*$`)
 
-// yamlScalar writes a string on one line, quoted unless every YAML reader takes
-// the plain text for that string or for a time.
+// yamlScalar writes a string on one line, quoted unless yaml.v3 takes the plain
+// text for that string or for a time.
 func yamlScalar(text string) string {
 	var document yaml.Node
 	if yamlPlain.MatchString(text) && yaml.Unmarshal([]byte(text), &document) == nil {

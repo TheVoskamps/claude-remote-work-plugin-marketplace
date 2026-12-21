@@ -266,6 +266,8 @@ func (s *sessionServer) approveChannel(arguments json.RawMessage) (string, error
 	if !yes {
 		return "not approved", nil
 	}
+	// Only the time comes from after the yes. The name and visibility stay those
+	// the person saw, so the hub stops a channel that changed during the dialog.
 	now, err := hub.channel(of)
 	if err == nil {
 		err = saveApproval(of, channelRecord{Name: shown.Name, Visibility: shown.Visibility, At: now.At})
