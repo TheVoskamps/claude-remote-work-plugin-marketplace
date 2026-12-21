@@ -7,11 +7,13 @@ disable-model-invocation: true
 # Slack Connect
 
 Take the person through these steps in order. Finish each one before you
-start the next. When a `slack-remote-control` command fails, show the
-person its error line and settle the cause before you go on.
+start the next. When a `slack-remote-control` command or an
+`approve_channel` call fails, show the person its error and settle the
+cause before you go on.
 
 Never read the tokens file, and never ask for a token in the
-conversation. Never write `config.yml`: the person edits it.
+conversation. Never write `config.yml` yourself: the person adds the
+route, and `approve_channel` writes the approval.
 
 ## 1. Create the Slack app
 
@@ -87,7 +89,17 @@ one. Wait until the person says the file is saved.
 Ask the person to send `/invite @<name>` in the channel, with the app's
 name from step 1. The app cannot post to a channel it is not in.
 
-## 5. Post a test message
+## 5. Approve the channel
+
+Call the tool `approve_channel` of this plugin's MCP server `slack`. For
+a repository other than the current checkout's, pass
+`<host>/<owner>/<repo>` as `repo`. The tool asks the person in a dialog
+whether to use the channel, and only they can answer it.
+
+When it returns `approved` or `already approved`, go on. When it returns
+`not approved`, the person said no: stop here.
+
+## 6. Post a test message
 
 ```bash
 slack-remote-control post "Claude Code is connected to this channel."

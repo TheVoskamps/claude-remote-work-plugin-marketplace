@@ -72,6 +72,13 @@ type slackCall struct {
 	token   string
 	channel string
 	text    string
+	thread  string // of a chat.postMessage
+}
+
+// stubChannel is what the stub says about a channel.
+type stubChannel struct {
+	name                                string
+	isPrivate, isExtShared, isOrgShared bool
 }
 
 // slackAnswer is what the stub answers a call with. Its zero value is success.
@@ -89,6 +96,10 @@ type slackStub struct {
 	calls  []slackCall
 	answer func(slackCall) slackAnswer // runs before the default answer
 
+	// The channels that are not private ones named by their ID.
+	channels map[string]stubChannel
+	date     time.Time // of every answer; the clock's when zero
+
 	messages map[string][]string // each channel's messages as JSON, oldest first
 	sockets  map[*websocket.Conn]string
 	noHello  bool // a new socket gets no hello
@@ -98,7 +109,7 @@ type slackStub struct {
 }
 
 func newSlackStub(t *testing.T) *slackStub {
-	stub := &slackStub{messages: map[string][]string{}, sockets: map[*websocket.Conn]string{}}
+	stub := &slackStub{channels: map[string]stubChannel{}, messages: map[string][]string{}, sockets: map[*websocket.Conn]string{}}
 	stub.Server = httptest.NewServer(stub)
 	t.Cleanup(stub.Close)
 	return stub
@@ -109,15 +120,18 @@ func (s *slackStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveSocket(w, r, team)
 		return
 	}
-	var arguments struct{ Channel, Text string }
-	if strings.HasSuffix(r.URL.Path, "/conversations.replies") {
+	var arguments struct {
+		Channel, Text string
+		Thread        string `json:"thread_ts"`
+	}
+	if strings.Contains(r.URL.Path, "/conversations.") {
 		arguments.Channel = r.PostFormValue("channel") // empty with a JSON body
 	} else {
 		_ = json.NewDecoder(r.Body).Decode(&arguments)
 	}
 	call := slackCall{
 		strings.TrimPrefix(r.URL.Path, "/api/"), strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "),
-		arguments.Channel, arguments.Text,
+		arguments.Channel, arguments.Text, arguments.Thread,
 	}
 	s.mu.Lock()
 	s.calls = append(s.calls, call)
@@ -126,6 +140,12 @@ func (s *slackStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var given slackAnswer
 	if answer != nil {
 		given = answer(call)
+	}
+	s.mu.Lock()
+	date := s.date
+	s.mu.Unlock()
+	if !date.IsZero() {
+		w.Header().Set("Date", date.UTC().Format(http.TimeFormat))
 	}
 	if given.retryAfter != "" {
 		w.Header().Set("Retry-After", given.retryAfter)
@@ -138,6 +158,8 @@ func (s *slackStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch call.method {
 	case "apps.connections.open":
 		body["url"] = "ws" + strings.TrimPrefix(s.URL, "http") + "/socket/" + team + "?ticket=" + call.token
+	case "conversations.info":
+		body = s.info(call.channel)
 	case "conversations.replies":
 		body = s.page(call.channel, r.PostFormValue("ts"), r.PostFormValue("cursor"))
 	}
@@ -159,6 +181,27 @@ func plainJSON(value any) string {
 	encoder.SetEscapeHTML(false)
 	_ = encoder.Encode(value)
 	return text.String()
+}
+
+// info answers conversations.info.
+func (s *slackStub) info(channel string) map[string]any {
+	if channel == "" {
+		return map[string]any{"ok": false, "error": "channel_not_found"}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	is, set := s.channels[channel]
+	if !set {
+		is = stubChannel{name: channel, isPrivate: true}
+	}
+	return map[string]any{"ok": true, "channel": map[string]any{
+		"id": channel, "name": is.name, "is_private": is.isPrivate, "is_ext_shared": is.isExtShared, "is_org_shared": is.isOrgShared,
+	}}
+}
+
+// become changes what a channel is.
+func (s *slackStub) become(channel string, is stubChannel) {
+	s.change(func() { s.channels[channel] = is })
 }
 
 // page answers conversations.replies with two messages at a time, the root
@@ -340,13 +383,35 @@ func (w *world) config(text string) {
 	}
 }
 
+func (w *world) readConfig() string {
+	w.t.Helper()
+	data, err := os.ReadFile(filepath.Join(w.root, "c", programName, configFileName))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return string(data)
+}
+
+// recordOf is the approved record of a channel as the stub has it by default,
+// from before every message of the tests.
+func recordOf(channel string) channelRecord {
+	return channelRecord{Name: channel, Visibility: "private", At: "1970-01-01T00:00:00Z"}
+}
+
+// approvedRoute is the value of a route in config.yml.
+func approvedRoute(workspace, channel string) string {
+	record := recordOf(channel)
+	return "{workspace: " + workspace + ", channel: " + channel + ", channel-approved-id: " + channel + ", channel-name: " + record.Name +
+		", channel-visibility: " + record.Visibility + ", channel-approved: " + record.At + "}"
+}
+
 // routed writes a config that routes h/o/<channel> for each channel to the
-// workspace, and stores a pair for it.
+// workspace, approved, and stores a pair for it.
 func (w *world) routed(workspace string, pair tokenPair, idle string, channels ...string) {
 	w.t.Helper()
 	text := "idle-timeout: " + idle + "\nroutes:\n"
 	for _, channel := range channels {
-		text += "  repo:h/o/" + channel + ": {workspace: " + workspace + ", channel: " + channel + "}\n"
+		text += "  repo:h/o/" + channel + ": " + approvedRoute(workspace, channel) + "\n"
 	}
 	w.config(text)
 	w.store(workspace, pair)
@@ -472,7 +537,8 @@ func clientOver(connection net.Conn) *http.Client {
 }
 
 func postBody(workspace, channel, text string) string {
-	body, _ := json.Marshal(hubRequest{Op: opPost, Workspace: workspace, Channel: channel, Text: text})
+	record := recordOf(channel)
+	body, _ := json.Marshal(hubRequest{Op: opPost, Workspace: workspace, Channel: channel, Approved: &record, Text: text})
 	return string(body)
 }
 

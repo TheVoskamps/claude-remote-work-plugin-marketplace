@@ -46,7 +46,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func dispatch(args []string, stdout io.Writer) error {
-	const names = "app-link, hub, post, test or tokens"
+	const names = "app-link, hub, post, session, test or tokens"
 	if len(args) == 0 {
 		return errors.New("name a command: " + names)
 	}
@@ -57,6 +57,8 @@ func dispatch(args []string, stdout io.Writer) error {
 		return runHub(rest, stdout)
 	case "post":
 		return runPost(rest, stdout)
+	case sessionSubcommand:
+		return runSession(rest, os.Stdin, stdout)
 	case "test":
 		return runTest(rest, stdout)
 	case "tokens":

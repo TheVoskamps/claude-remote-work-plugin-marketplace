@@ -148,21 +148,23 @@ func storeTokens(dir, workspace string, pair tokenPair) error {
 	if err != nil {
 		return fmt.Errorf("writing the tokens file: %w", err)
 	}
-	if err := replaceFile(path, data); err != nil {
+	if err := replaceFile(path, data, 0o600); err != nil {
 		return fmt.Errorf("writing the tokens file: %w", err)
 	}
 	return nil
 }
 
-// replaceFile swaps in a new file with mode 600, so that no reader sees a
-// partly written one.
-func replaceFile(path string, data []byte) error {
+// replaceFile swaps in a new file, so that no reader sees a partly written one.
+func replaceFile(path string, data []byte, mode os.FileMode) error {
 	// os.CreateTemp creates the file with mode 600.
 	temporary, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
 	if err != nil {
 		return err
 	}
 	_, err = temporary.Write(data)
+	if err == nil {
+		err = temporary.Chmod(mode)
+	}
 	if err == nil {
 		err = temporary.Sync()
 	}

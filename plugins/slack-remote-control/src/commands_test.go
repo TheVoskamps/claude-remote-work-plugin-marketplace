@@ -119,9 +119,9 @@ func TestConnectFromNothing(t *testing.T) {
 		t.Error("tokens wrote config.yml")
 	}
 
-	w.config("routes:\n  org:h/o: {workspace: T1, channel: C1}\n")
+	w.config("routes:\n  org:h/o: " + approvedRoute("T1", "C1") + "\n")
 	w.post("C1", "hello")
-	if got := w.slack.made("chat.postMessage"); len(got) != 1 || got[0] != (slackCall{"chat.postMessage", "xoxb-good-T1", "C1", "hello"}) {
+	if got := w.slack.made("chat.postMessage"); len(got) != 1 || got[0] != (slackCall{"chat.postMessage", "xoxb-good-T1", "C1", "hello", ""}) {
 		t.Errorf("Slack got %v", got)
 	}
 }
@@ -158,8 +158,9 @@ func TestFormTimesOut(t *testing.T) {
 func TestPostFindsTheRepository(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	w.config("routes:\n  repo:h/o/r: {workspace: T1, channel: C1}\n")
+	w.config("routes:\n  repo:h/o/r: " + approvedRoute("T1", "C1") + "\n")
 	w.store("T1", goodPair("T1"))
+	w.set(projectDirEnv, "/nowhere") // Only the session server reads it.
 	inCheckout := func(args ...string) (int, string, string) {
 		p := &process{Cmd: exec.Command(os.Args[0], args...)}
 		p.Env, p.Dir, p.Stdout, p.Stderr = w.environ, filepath.Join(w.root, "checkout"), &p.out, &p.err
@@ -208,7 +209,7 @@ func TestUsageFailures(t *testing.T) {
 		{}, {"dance"}, {"post"}, {"post", "a", "b"}, {"post", ""}, {"post", "--repo=", "x"}, {"post", "--repo=o/r", "x"},
 		{"post", "--what", "x"}, {"tokens", "xoxb-1"}, {"app-link"}, {"app-link", ""},
 		{"app-link", strings.Repeat("n", 36)}, {"app-link", "a", "b"}, {"hub", "x"}, {"post", "--repo=h/o/r", "x"},
-		{"test", "x"}, {"test", "--repo=o/r"}, {"test", "--repo=h/o/r"}, {"test"},
+		{"session", "x"}, {"test", "x"}, {"test", "--repo=o/r"}, {"test", "--repo=h/o/r"}, {"test"},
 	} {
 		status, stdout, stderr := w.run(args...)
 		if status != 1 || stdout != "" || !strings.HasPrefix(stderr, "slack-remote-control: ") || strings.Count(stderr, "\n") != 1 {

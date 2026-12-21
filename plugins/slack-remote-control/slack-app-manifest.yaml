@@ -7,8 +7,10 @@ oauth_config:
   scopes:
     bot:
       - channels:history
+      - channels:read
       - chat:write
       - groups:history
+      - groups:read
 settings:
   event_subscriptions:
     bot_events:
