@@ -686,7 +686,7 @@ func (h *hub) compare(request *hubRequest, current channelRecord) error {
 }
 
 // describe turns the error of a request into the answer to its client. A refusal
-// that is not yet a *wireError is a post's.
+// that is not yet a *wireError is a post's or an update's.
 func (h *hub) describe(request *hubRequest, err error) *wireError {
 	if err == nil {
 		return nil
