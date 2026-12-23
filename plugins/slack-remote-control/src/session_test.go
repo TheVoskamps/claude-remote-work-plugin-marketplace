@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,10 +17,12 @@ import (
 // claude is a Claude Code session as its session server sees it.
 type claude struct {
 	t      *testing.T
+	server *os.Process
 	stdin  io.WriteCloser
 	lines  chan string
 	ended  chan error
 	called int
+	passed []map[string]any // the messages that await has passed over
 }
 
 // session starts a session server in dir, with projectDir as the value of
@@ -42,6 +45,7 @@ func (w *world) session(dir, projectDir string) *claude {
 	if err := command.Start(); err != nil {
 		w.t.Fatal(err)
 	}
+	c.server = command.Process
 	go func() {
 		output := bufio.NewReader(stdout)
 		for {
@@ -92,7 +96,11 @@ func (c *claude) call(arguments string) {
 // and the function that answers it with a JSON-RPC result or error.
 func (c *claude) question() (question string, answer func(string)) {
 	c.t.Helper()
-	message := c.next()
+	return c.dialog(c.next())
+}
+
+func (c *claude) dialog(message map[string]any) (question string, answer func(string)) {
+	c.t.Helper()
 	params, _ := message["params"].(map[string]any)
 	if schema, _ := json.Marshal(params["requestedSchema"]); message["method"] != "elicitation/create" || params["mode"] != "form" ||
 		string(schema) != `{"properties":{},"type":"object"}` || len(params) != 3 {
@@ -153,7 +161,9 @@ func TestSessionProtocol(t *testing.T) {
 	c := w.session(w.root, "")
 	for _, test := range []struct{ line, want string }{
 		{`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"elicitation":{}}}}`,
-			`{"id":0,"jsonrpc":"2.0","result":{"capabilities":{"tools":{}},"protocolVersion":"2025-11-25","serverInfo":{"name":"slack-remote-control","version":"0.0.0-dev"}}}`},
+			`{"id":0,"jsonrpc":"2.0","result":{"capabilities":{"experimental":{"claude/channel":{},"claude/channel/permission":{}},"tools":{}},"instructions":"Messages from Slack arrive as \u003cchannel source=\"plugin:slack-remote-control:slack\" ...\u003e. `},
+		{`{"jsonrpc":"2.0","id":1,"method":"initialize"}`,
+			`"protocolVersion":"2025-11-25","serverInfo":{"name":"slack-remote-control","version":"0.0.0-dev"}}}`},
 		{`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" + `{"jsonrpc":"2.0","method":"notifications/what","params":{}}` + "\n" +
 			`{"jsonrpc":"2.0","id":"p","method":"ping"}`, `{"id":"p","jsonrpc":"2.0","result":{}}`},
 		{`{"jsonrpc":"2.0","id":3,"method":"resources/list"}`, `{"error":{"code":-32601,"message":"method not found"},"id":3,"jsonrpc":"2.0"}`},
@@ -176,9 +186,13 @@ func TestSessionProtocol(t *testing.T) {
 		}
 	}
 	c.send(`{"jsonrpc":"2.0","id":7,"method":"tools/list"}`)
-	tools := c.next()["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 1 || tools[0].(map[string]any)["name"] != "approve_channel" {
-		t.Errorf("the tools are %v", tools)
+	var names []string
+	for _, tool := range c.next()["result"].(map[string]any)["tools"].([]any) {
+		names = append(names, tool.(map[string]any)["name"].(string))
+	}
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"approve_channel", "post", "set_relay", "sync"}) {
+		t.Errorf("the tools are %v", names)
 	}
 	c.stdin.Close()
 	select {
@@ -405,18 +419,7 @@ func TestTwoSessionsShareAHub(t *testing.T) {
 	w.config("routes:\n  repo:h/o/one: {workspace: T1, channel: C1}\n  org:h/p:\n    workspace: T2\n    channel: C2\n")
 	w.store("T1", goodPair("T1"))
 	w.store("T2", goodPair("T2"))
-	checkout := func(name, remote string) string {
-		dir := filepath.Join(w.root, name)
-		for _, args := range [][]string{{"init", "-q", dir}, {"-C", dir, "remote", "add", "origin", remote}} {
-			command := exec.Command("git", args...)
-			command.Env = w.environ
-			if output, err := command.CombinedOutput(); err != nil {
-				t.Fatalf("git %v: %s", args, output)
-			}
-		}
-		return dir
-	}
-	first, second := checkout("one", "git@h:o/one.git"), checkout("two", "https://h/p/two")
+	first, second := w.checkout("one", "git@h:o/one.git"), w.checkout("two", "https://h/p/two")
 	one, two := w.session(second, first), w.session(w.root, second)
 	one.call(`{}`)
 	question, yesOne := one.question()

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,8 +26,8 @@ func newOpening() *opening { return &opening{done: make(chan struct{})} }
 
 // session is one Socket Mode connection, from Slack's hello until it drops.
 type session struct {
-	dropped context.Context // done once the connection drops
-	drop    context.CancelFunc
+	dropped context.Context // done once the connection drops, with errReconnect as its cause when Slack asked for that
+	drop    context.CancelCauseFunc
 
 	mu            sync.Mutex
 	subscriptions map[*subscription]bool
@@ -34,9 +35,17 @@ type session struct {
 
 func newSession() *session {
 	s := &session{subscriptions: map[*subscription]bool{}}
-	s.dropped, s.drop = context.WithCancel(context.Background())
+	s.dropped, s.drop = context.WithCancelCause(context.Background())
 	return s
 }
+
+// errReconnect means that Slack ended a connection to have the hub make a new
+// one.
+var errReconnect = errors.New("slack asked for a new connection")
+
+// toReconnect reports whether the connection dropped because Slack asked for a
+// new one.
+func (s *session) toReconnect() bool { return errors.Is(context.Cause(s.dropped), errReconnect) }
 
 func (s *session) join(sub *subscription) {
 	s.mu.Lock()
@@ -56,9 +65,37 @@ func (s *session) deliver(message threadMessage) {
 	defer s.mu.Unlock()
 	for sub := range s.subscriptions {
 		if sub.channel == message.Channel && message.isPersonsReply(sub.threadTS) {
-			sub.hold(message)
+			sub.hold(streamItem{reply: message})
 		}
 	}
+}
+
+// deliverInteraction hands the payload of an `interactive` envelope to every
+// subscription to the thread of the message it is about.
+func (s *session) deliverInteraction(envelopeID string, payload json.RawMessage) error {
+	var about struct {
+		Channel struct {
+			ID string `json:"id"`
+		} `json:"channel"`
+		Message struct {
+			ThreadTS string `json:"thread_ts"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(payload, &about); err != nil {
+		return err
+	}
+	var line bytes.Buffer
+	if err := json.Compact(&line, payload); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for sub := range s.subscriptions {
+		if sub.channel == about.Channel.ID && sub.threadTS == about.Message.ThreadTS {
+			sub.hold(streamItem{envelopeID: envelopeID, interaction: line.Bytes()})
+		}
+	}
+	return nil
 }
 
 // openSession returns the workspace's open session, waiting for it as long as
@@ -99,7 +136,7 @@ func (h *hub) keepConnected(workspace string, pair tokenPair, next *opening) {
 		switch {
 		case h.drained.Err() != nil:
 			if open != nil {
-				open.drop()
+				open.drop(err)
 			}
 			return
 		case open != nil:
@@ -107,7 +144,7 @@ func (h *hub) keepConnected(workspace string, pair tokenPair, next *opening) {
 			// A subscriber that sees the drop must find the new opening.
 			next = newOpening()
 			h.setOpening(workspace, next)
-			open.drop()
+			open.drop(err)
 		case !temporary(err):
 			next.err = pairError(workspace, err)
 			h.setOpening(workspace, nil)
@@ -188,7 +225,11 @@ func (h *hub) runConnection(ctx context.Context, workspace string, pair tokenPai
 				open = opened()
 			}
 		case "disconnect":
-			return fmt.Errorf("slack ended it: %s", envelope.Reason)
+			// With any other reason Slack wants the hub to connect again.
+			if envelope.Reason == "link_disabled" {
+				return errors.New("slack ended it: Socket Mode is turned off for the app")
+			}
+			return fmt.Errorf("%w: %s", errReconnect, envelope.Reason)
 		case "events_api":
 			var payload struct {
 				Event threadMessage `json:"event"`
@@ -197,6 +238,13 @@ func (h *hub) runConnection(ctx context.Context, workspace string, pair tokenPai
 				h.log.Printf("workspace %q: an event is not a message: %q", workspace, err.Error())
 			} else if open != nil {
 				open.deliver(payload.Event)
+			}
+		case eventInteractive:
+			if open == nil {
+				continue
+			}
+			if err := open.deliverInteraction(envelope.EnvelopeID, envelope.Payload); err != nil {
+				h.log.Printf("workspace %q: an interaction is not about a message: %q", workspace, err.Error())
 			}
 		}
 	}

@@ -1,0 +1,329 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// inC1 returns the body of a request about C1 as the person approved it.
+func inC1(change func(*hubRequest)) string {
+	record := recordOf("C1")
+	request := hubRequest{Workspace: "T1", Channel: "C1", Approved: &record}
+	change(&request)
+	body, _ := json.Marshal(request)
+	return string(body)
+}
+
+func endBody(text string) string {
+	return inC1(func(r *hubRequest) { r.Op, r.ThreadTS, r.Text = opEnd, root, text })
+}
+
+// lastWords is a subscribe to the thread root with a `final`.
+var lastWords = inC1(func(r *hubRequest) { r.Op, r.ThreadTS, r.Final = opSubscribe, root, &finalReply{"gone"} })
+
+func (f *follower) leaves() {
+	f.t.Helper()
+	f.response.Body.Close()
+	eventually(f.t, "the stream ends", func() bool { _, open := <-f.events; return !open })
+}
+
+func TestPostAndUpdatePassTheirArguments(t *testing.T) {
+	t.Parallel()
+	w := listening(t)
+	const blocks = `[{"type":"divider"}]`
+	response, body := w.request(nil, "POST", "/", version, inC1(func(r *hubRequest) {
+		r.Op, r.Text, r.ThreadTS, r.Blocks = opPost, "a", root, json.RawMessage(blocks)
+	}))
+	posts := w.slack.made("chat.postMessage")
+	if response.StatusCode != 200 || len(posts) != 1 || posts[0].thread != root || posts[0].blocks != blocks {
+		t.Errorf("post answers %s and Slack got %v", body, posts)
+	}
+	update := inC1(func(r *hubRequest) { r.Op, r.Text, r.TS, r.Blocks = opUpdate, "b", "7.0", json.RawMessage(blocks) })
+	response, body = w.request(nil, "POST", "/", version, update)
+	if updates := w.slack.made("chat.update"); response.StatusCode != 200 || body != `{"channel":"C1","ts":"7.0"}` ||
+		len(updates) != 1 || updates[0].ts != "7.0" || updates[0].text != "b" || updates[0].blocks != blocks || updates[0].thread != "" {
+		t.Errorf("update answers %s and Slack got %v", body, updates)
+	}
+
+	w.slack.become("C1", renamed)
+	response, body = w.request(nil, "POST", "/", version, update)
+	wantCode(t, response, body, codeChannelChanged)
+	if response, body := w.request(nil, "POST", "/", version, endBody("over")); response.StatusCode != 202 {
+		t.Errorf("end answers %s", body)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := w.slack.made("chat.update"); len(got) != 1 || len(w.slack.made("chat.postMessage")) != 1 {
+		t.Errorf("on a changed channel Slack got %v and %v", got, w.slack.made("chat.postMessage"))
+	}
+}
+
+func TestEndAnswersBeforeSlack(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.set(hubWaitEnv, "1s")
+	w.routed("T1", goodPair("T1"), "0", "C1")
+	w.startHub()
+	release := make(chan struct{})
+	w.slack.setAnswer(func(call slackCall) slackAnswer {
+		if call.method == "conversations.info" {
+			<-release
+		}
+		return slackAnswer{}
+	})
+	if response, body := w.request(nil, "POST", "/", version, endBody("over")); response.StatusCode != 202 || body != "{}" {
+		t.Errorf("end answers %d %s", response.StatusCode, body)
+	}
+	if got := w.slack.made("chat.postMessage"); len(got) != 0 {
+		t.Errorf("Slack got %v", got)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	if !w.hubRunning() {
+		t.Error("a hub with an end to post exited")
+	}
+	close(release)
+	if posts := w.notices(1); posts[0].text != "over" || posts[0].thread != root {
+		t.Errorf("Slack got %v", posts)
+	}
+	eventually(t, "the idle hub exits", func() bool { return !w.hubRunning() })
+}
+
+func TestFinal(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		then  func(*world) // after the subscriber left
+		posts int
+	}{
+		"nothing":             {func(*world) {}, 1},
+		"another subscribe":   {func(w *world) { w.followBody(lastWords).open() }, 0},
+		"an end without text": {func(w *world) { w.request(nil, "POST", "/", version, endBody("")) }, 0},
+		"a restart":           {func(w *world) { w.request(nil, "POST", "/", version, `{"op":"restart"}`) }, 0},
+		"a changed channel":   {func(w *world) { w.slack.become("C1", renamed) }, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			w.set(finalWaitEnv, "700ms")
+			w.set(hubWaitEnv, "1s")
+			w.routed("T1", goodPair("T1"), "0", "C1")
+			w.startHub()
+			stream := w.followBody(lastWords).open()
+			time.Sleep(1100 * time.Millisecond)
+			stream.leaves()
+			time.Sleep(200 * time.Millisecond)
+			if got := w.slack.made("chat.postMessage"); len(got) != 0 || !w.hubRunning() {
+				t.Errorf("before the wait was over Slack got %v", got)
+			}
+			test.then(w)
+			time.Sleep(900 * time.Millisecond)
+			if posts := w.notices(test.posts); test.posts == 1 && (posts[0].text != "gone" || posts[0].thread != root) {
+				t.Errorf("Slack got %v", posts)
+			}
+		})
+	}
+}
+
+func TestEndDropsTheFinal(t *testing.T) {
+	t.Parallel()
+	w := listening(t, finalWaitEnv, "200ms")
+	stream, other := w.followBody(lastWords).open(), w.followBody(lastWords).open()
+	stream.leaves()
+	time.Sleep(400 * time.Millisecond)
+	w.notices(0)
+	w.request(nil, "POST", "/", version, endBody("over"))
+	other.leaves()
+	time.Sleep(400 * time.Millisecond)
+	if posts := w.notices(1); posts[0].text != "over" {
+		t.Errorf("Slack got %v", posts)
+	}
+}
+
+func TestRestartDropsAnEnd(t *testing.T) {
+	t.Parallel()
+	w := listening(t)
+	var limited atomic.Bool
+	w.slack.setAnswer(func(call slackCall) slackAnswer {
+		if call.method == "conversations.info" {
+			limited.Store(true)
+			return slackAnswer{status: 429, retryAfter: "3600"}
+		}
+		return slackAnswer{}
+	})
+	w.request(nil, "POST", "/", version, endBody("over"))
+	eventually(t, "the end meets a rate limit", limited.Load)
+	w.request(nil, "POST", "/", version, `{"op":"restart"}`)
+	eventually(t, "the hub exits", func() bool { return !w.hubRunning() })
+	w.notices(0)
+}
+
+func TestInteractionsReachTheirThread(t *testing.T) {
+	t.Parallel()
+	w := listening(t)
+	mine, elsewhere := w.follow("T1", "C1", "").open(), w.followBody(subscribeBody("T1", "C1", "99.000000", "")).open()
+	about := func(thread string) string {
+		return `{ "type": "block_actions", "channel": {"id":"C1"}, "message": {"thread_ts": "` + thread + `"}, "text": "a  b" }`
+	}
+	envelope := w.slack.interact("T1", about(root))
+	got := <-mine.events
+	if !strings.HasPrefix(got.id, "id: ") || !strings.HasSuffix(got.id, ":"+envelope+"\n") || got.event != "event: interactive\n" ||
+		got.data != `data: {"type":"block_actions","channel":{"id":"C1"},"message":{"thread_ts":"`+root+`"},"text":"a  b"}`+"\n\n" {
+		t.Errorf("the event is %q", got)
+	}
+	lost := w.slack.interact("T1", about("55.0"))
+	eventually(t, "both are acknowledged", func() bool { return w.slack.acknowledged(envelope) && w.slack.acknowledged(lost) })
+	mine.quiet()
+	elsewhere.quiet()
+
+	w.slack.become("C1", renamed)
+	changed := w.slack.interact("T1", about(root))
+	mine.pauses()
+	eventually(t, "it is acknowledged", func() bool { return w.slack.acknowledged(changed) })
+}
+
+func TestServedVersions(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		setting, hub, client string
+		served               bool
+	}{
+		{"", "1.5.2", "1.3.0", true},
+		{"", "1.5.2", "1.2.9", false},
+		{"older-clients: 0\n", "1.5.2", "1.4.9", false},
+		{"older-clients: 0\n", "1.5.2", "1.5.0", true},
+		{"older-clients: same-major\n", "1.50.0", "1.0.0", true},
+		{"older-clients: same-major\n", "2.0.0", "1.9.0", false},
+		{"older-clients: 99\n", "2.0.0", "1.9.0", false},
+	} {
+		w := newWorld(t)
+		w.routed("T1", goodPair("T1"), "5m", "C1")
+		w.config(test.setting + w.readConfig())
+		w.set(versionEnv, test.hub)
+		w.startHub()
+		response, body := w.request(nil, "POST", "/", test.client, postBody("T1", "C1", "x"))
+		if test.served {
+			if response.StatusCode != 200 {
+				t.Errorf("%v: the answer is %s", test, body)
+			}
+			continue
+		}
+		wantCode(t, response, body, codeProtocolMismatch)
+		if got := response.Header.Get("Upgrade"); got != programName+"/"+test.hub {
+			t.Errorf("%v: the Upgrade header is %q", test, got)
+		}
+		if response, body := w.request(nil, "POST", "/", test.hub, postBody("T1", "C1", "x")); response.StatusCode != 200 {
+			t.Errorf("%v: after the refusal the hub answers %s", test, body)
+		}
+		if got := len(w.slack.made("chat.postMessage")); got != 1 {
+			t.Errorf("%v: a request without a thread led to %d posts", test, got)
+		}
+	}
+}
+
+func TestUnservedVersionIsToldInItsThread(t *testing.T) {
+	t.Parallel()
+	suspended := func(client, hub, oldest string) string {
+		return "This session runs slack-remote-control " + client + ", and the hub runs " + hub +
+			". Remote work over Slack is suspended for this session until it runs slack-remote-control " + oldest + " or later."
+	}
+	for name, test := range map[string]struct {
+		setting, hub, client, oldest string
+		failure                      string // of the first two posts
+		tries, silence               int
+		changed                      bool
+	}{
+		"default":        {hub: "1.5.2", client: "1.2.0", oldest: "1.3.0", tries: 1},
+		"same major":     {setting: "older-clients: same-major\n", hub: "2.5.2", client: "1.2.0", oldest: "2.0.0", tries: 1},
+		"low minor":      {hub: "2.1.0", client: "1.2.0", oldest: "2.0.0", tries: 1},
+		"temporary":      {hub: "1.5.2", client: "1.2.0", oldest: "1.3.0", failure: `{"ok":false,"error":"internal_error"}`, tries: 3},
+		"no answer":      {hub: "1.5.2", client: "1.2.0", oldest: "1.3.0", silence: 2, tries: 3},
+		"refused":        {hub: "1.5.2", client: "1.2.0", oldest: "1.3.0", failure: `{"ok":false,"error":"channel_not_found"}`, tries: 1},
+		"other channel":  {hub: "1.5.2", client: "1.2.0", oldest: "1.3.0", changed: true},
+		"exact boundary": {setting: "older-clients: 1\n", hub: "1.5.2", client: "1.3.9", oldest: "1.4.0", tries: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			w.routed("T1", goodPair("T1"), "5m", "C1")
+			w.config(test.setting + w.readConfig())
+			w.set(versionEnv, test.hub)
+			w.set(slackTimeoutEnv, "500ms")
+			w.startHub()
+			if test.changed {
+				w.slack.become("C1", renamed)
+			}
+			var tries atomic.Int32
+			w.slack.setAnswer(func(call slackCall) slackAnswer {
+				if call.method != "chat.postMessage" || tries.Add(1) > 2 {
+					return slackAnswer{}
+				}
+				if test.silence > 0 {
+					time.Sleep(700 * time.Millisecond)
+				}
+				return slackAnswer{body: test.failure}
+			})
+			want := suspended(test.client, test.hub, test.oldest)
+			for range 2 {
+				response, body := w.request(nil, "POST", "/", test.client, subscribeBody("T1", "C1", root, ""))
+				if got := wantCode(t, response, body, codeProtocolMismatch); got != want {
+					t.Errorf("the message is %q; want %q", got, want)
+				}
+			}
+			for _, post := range w.notices(test.tries) {
+				if post.text != want || post.thread != root || post.channel != "C1" {
+					t.Errorf("the notice is %v", post)
+				}
+			}
+			if test.tries == 1 && test.failure != "" && !strings.Contains(w.log(), "channel_not_found") {
+				t.Errorf("the log is %s", w.log())
+			}
+			if !w.hubRunning() {
+				t.Error("the hub exited")
+			}
+		})
+	}
+}
+
+func TestLowestHubVersion(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.routed("T1", goodPair("T1"), "5m", "C1")
+	path := filepath.Join(w.state, minHubVersionFileName)
+	if err := os.WriteFile(path, []byte("1.4.0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w.set(versionEnv, "1.3.9")
+	if status, stdout, stderr := w.run(hubSubcommand); status != 0 || stdout != "" || stderr != "" {
+		t.Errorf("a hub below the lowest version exits %d, printing %q and %q", status, stdout, stderr)
+	}
+	waiting := w.start("post", "--repo=h/o/C1", "from the older")
+	time.Sleep(300 * time.Millisecond)
+	w.set(versionEnv, "1.4.0")
+	w.startHub()
+	if status, _, stderr := waiting.ended(t); status != 0 {
+		t.Errorf("the older client's post fails: %s", stderr)
+	}
+	if data, _ := os.ReadFile(path); string(data) != "1.4.0\n" || w.hubsStarted() != 1 {
+		t.Errorf("the file holds %q; %d hubs started", data, w.hubsStarted())
+	}
+}
+
+func TestNewerClientReplacesTheHub(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.routed("T1", goodPair("T1"), "5m", "C1")
+	w.set(versionEnv, "0.9.0")
+	old := w.startHub()
+	w.set(versionEnv, "0.10.0")
+	w.post("C1", "x")
+	old.ended(t)
+	if data, _ := os.ReadFile(filepath.Join(w.state, minHubVersionFileName)); strings.TrimSpace(string(data)) != "0.10.0" {
+		t.Errorf("the file holds %q", data)
+	}
+	if !strings.Contains(w.log(), "hub 0.10.0 started") || w.hubsStarted() != 2 || len(w.slack.made("chat.postMessage")) != 1 {
+		t.Errorf("the log is %s", w.log())
+	}
+}

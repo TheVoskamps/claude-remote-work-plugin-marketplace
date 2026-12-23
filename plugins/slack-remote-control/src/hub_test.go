@@ -85,9 +85,11 @@ func TestErrorTable(t *testing.T) {
 		{"POST", "/", version, postBody("T3", "C1", "x"), codeTokensRefused, "app-level token of workspace T3: invalid_auth"},
 		{"GET", "/", "", good, codeBadRequest, "GET"},
 		{"POST", "/post", "", good, codeBadRequest, "/post"},
-		{"POST", "/", "9.9.9", good, codeProtocolMismatch, "9.9.9"},
-		{"GET", "/", "9.9.9", good, codeProtocolMismatch, "9.9.9"},
-		{"POST", "/post", "9.9.9", good, codeProtocolMismatch, "9.9.9"},
+		{"POST", "/", "new", good, codeBadRequest, `"new"`},
+		{"POST", "/", version, `{"op":"update","workspace":"T1","channel":"C1","text":"x"}`, codeBadRequest, "ts"},
+		{"POST", "/", version, `{"op":"update","workspace":"T1","channel":"C1","text":"x","ts":"1.0"}`, codeBadRequest, "approved"},
+		{"POST", "/", version, `{"op":"end","workspace":"T1","channel":"C1","text":"x"}`, codeBadRequest, "thread_ts"},
+		{"POST", "/", version, `{"op":"end","workspace":"T1","channel":"C1","text":"x","thread_ts":"1.0"}`, codeBadRequest, "approved"},
 		{"POST", "/", version, postBody("T1", "Cerror", "x"), codeSlackError, "not_in_channel"},
 		{"POST", "/", version, postBody("T1", "Chtml", "x"), codeSlackUnreachable, "500"},
 		{"POST", "/", version, postBody("T1", "Cnotok", "x"), codeSlackUnreachable, "JSON"},
@@ -97,33 +99,8 @@ func TestErrorTable(t *testing.T) {
 		if says := wantCode(t, response, body, test.code); !strings.Contains(says, test.says) {
 			t.Errorf("the message is %q; want it to say %q", says, test.says)
 		}
-		wantUpgrade := ""
-		if test.code == codeProtocolMismatch {
-			wantUpgrade = "slack-remote-control/" + version
-		}
-		if got := response.Header.Get("Upgrade"); got != wantUpgrade {
+		if got := response.Header.Get("Upgrade"); got != "" {
 			t.Errorf("%s: the Upgrade header is %q", test.code, got)
-		}
-	}
-}
-
-func TestClientOfAnotherVersion(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		hub, client string
-		update      bool
-	}{{"0.10.0", "0.9.0", true}, {"0.9.0", "0.10.0", false}} {
-		w := newWorld(t)
-		w.routed("T1", goodPair("T1"), "5m", "C1")
-		w.set(versionEnv, test.hub)
-		w.startHub()
-		w.set(versionEnv, test.client)
-		status, _, stderr := w.run("post", "--repo=h/o/C1", "x")
-		if status != 1 || !strings.Contains(stderr, test.hub) || !strings.Contains(stderr, test.client) {
-			t.Errorf("post exits %d with %q", status, stderr)
-		}
-		if strings.Contains(stderr, "update") != test.update {
-			t.Errorf("hub %s, client %s: the message is %q", test.hub, test.client, stderr)
 		}
 	}
 }

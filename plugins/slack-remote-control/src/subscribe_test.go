@@ -156,6 +156,19 @@ func sameJSON(a, b string) bool {
 	return strip(a) == strip(b)
 }
 
+// hears checks that the next event is one without an id, of the name given.
+func (f *follower) hears(name string) {
+	f.t.Helper()
+	select {
+	case got, open := <-f.events:
+		if !open || got != (streamEvent{"", "event: " + name + "\n", "data: {}\n\n"}) {
+			f.t.Fatalf("the stream has %q, open %t; want %s", got, open, name)
+		}
+	case <-time.After(patience):
+		f.t.Fatalf("the stream has no %s", name)
+	}
+}
+
 // quiet checks that the stream is open and has no further event.
 func (f *follower) quiet() {
 	f.t.Helper()
@@ -261,29 +274,55 @@ func TestOnlyPeoplesRepliesArePushed(t *testing.T) {
 	}
 }
 
-func TestDropEndsOneWorkspacesStreams(t *testing.T) {
+func TestDropReachesOneWorkspacesStreams(t *testing.T) {
 	t.Parallel()
-	for name, drop := range map[string]func(*world){
-		"disconnect": func(w *world) { w.slack.sendAll("T1", `{"type":"disconnect","reason":"refresh_requested"}`) },
-		"broken":     func(w *world) { w.slack.socketsOf("T1")[0].CloseNow() },
+	for name, test := range map[string]struct {
+		drop func(*world)
+		asks bool // Slack wants a new connection
+	}{
+		"refresh":  {func(w *world) { w.slack.sendAll("T1", `{"type":"disconnect","reason":"refresh_requested"}`) }, true},
+		"warning":  {func(w *world) { w.slack.sendAll("T1", `{"type":"disconnect","reason":"warning"}`) }, true},
+		"disabled": {func(w *world) { w.slack.sendAll("T1", `{"type":"disconnect","reason":"link_disabled"}`) }, false},
+		"broken":   {func(w *world) { w.slack.socketsOf("T1")[0].CloseNow() }, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			w := listening(t)
 			one, two, other := w.follow("T1", "C1", "").open(), w.follow("T1", "C9", "").open(), w.follow("T2", "C2", "").open()
+			old := w.slack.socketsOf("T1")[0]
 			w.slack.change(func() { w.slack.noHello = true })
-			drop(w)
-			one.ends()
-			two.ends()
+			test.drop(w)
+			if test.asks {
+				one.ends()
+				two.ends()
+			} else {
+				one.hears(eventLost)
+				two.hears(eventLost)
+			}
 
 			// The connection is open again, but has no hello yet.
 			w.slack.change(func() { w.slack.messages["C1"] = append(w.slack.messages["C1"], numbered(1)) })
 			again := w.follow("T1", "C1", "")
-			eventually(t, "the hub reconnects", func() bool { return len(w.slack.socketsOf("T1")) == 1 })
+			eventually(t, "the hub reconnects", func() bool {
+				open := w.slack.socketsOf("T1")
+				return len(open) == 1 && open[0] != old
+			})
 			again.waits(200 * time.Millisecond)
 			w.slack.sendAll("T1", `{"type":"hello"}`)
 			again.open().gets(numbered(1))
 			again.quiet()
+			if !test.asks {
+				one.hears(eventReestablished)
+				two.hears(eventReestablished)
+				one.gets(numbered(1))
+				w.slack.say("T1", "C1", numbered(2))
+				one.gets(numbered(2))
+				one.quiet()
+				two.quiet()
+			}
+			if got := len(w.slack.made("chat.postMessage")); got != 0 {
+				t.Errorf("the drop caused %d posts", got)
+			}
 			w.slack.say("T2", "C2", reply("C2", root, "101.000000", "x"))
 			other.gets(reply("C2", root, "101.000000", "x"))
 		})
@@ -297,11 +336,19 @@ func TestUnansweredPingDropsTheConnection(t *testing.T) {
 	time.Sleep(700 * time.Millisecond)
 	stream.quiet()
 	w.slack.change(func() { w.slack.noPong = true })
-	stream.ends()
+	stream.hears(eventLost)
 	w.slack.change(func() { w.slack.noPong = false })
-	again := w.follow("T1", "C1", "").open()
 	w.slack.say("T1", "C1", numbered(1))
-	again.gets(numbered(1))
+	for {
+		// A connection made while pings still got no answer drops too.
+		stream.hears(eventReestablished)
+		if got := <-stream.events; got.event != "event: "+eventLost+"\n" {
+			if got.event != "event: message\n" {
+				t.Errorf("the stream has %q", got)
+			}
+			break
+		}
+	}
 }
 
 func TestTemporaryFailures(t *testing.T) {

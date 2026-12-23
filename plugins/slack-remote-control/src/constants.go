@@ -15,6 +15,14 @@ const (
 	hubLockName    = "hub.lock"
 	hubLogName     = "hub.log"
 
+	// minHubVersionFileName is the file that holds the lowest version of which a
+	// hub may run.
+	minHubVersionFileName = "min-hub-version"
+
+	// A session's state is in sessionsDirName/<session ID>/sessionFileName.
+	sessionsDirName = "sessions"
+	sessionFileName = "session.yml"
+
 	manifestFileName = "slack-app-manifest.yaml"
 
 	slackAPIEnv     = "SLACK_REMOTE_CONTROL_SLACK_API_URL"
@@ -25,22 +33,39 @@ const (
 	starterEnv    = "SLACK_REMOTE_CONTROL_STARTER"
 	starterHeader = "Slack-Remote-Control-Starter"
 
-	// protocolHeader carries the client's version. The hub refuses a request
-	// whose version is not its own.
+	// protocolHeader carries the client's version. The hub gives way to a client
+	// of a higher version, and refuses one too far below its own.
 	protocolHeader = "Slack-Remote-Control-Protocol"
 
 	// projectDirEnv names the directory a session started in. Claude Code sets
 	// it for the session's MCP servers.
 	projectDirEnv = "CLAUDE_PROJECT_DIR"
 
+	// enabledEnv says with enabledValue that a session is to run in Slack.
+	enabledEnv   = "SLACK_REMOTE_CONTROL"
+	enabledValue = "1"
+
+	// The names by which Claude Code knows the session server and the plugin.
+	channelSource = "plugin:slack-remote-control:slack"
+	pluginID      = "slack-remote-control@thevoskamps-remote-work"
+
 	opChannel   = "channel"
+	opEnd       = "end"
 	opPost      = "post"
 	opRestart   = "restart"
 	opSubscribe = "subscribe"
+	opUpdate    = "update"
 
 	// The names of a stream's events.
 	eventMessage        = "message"
+	eventInteractive    = "interactive"
 	eventChannelChanged = codeChannelChanged
+	eventLost           = "slack-connection-lost"
+	eventReestablished  = "slack-connection-reestablished"
+
+	// The names of the buttons under a permission request.
+	allowAction = "allow"
+	denyAction  = "deny"
 
 	// hubReady is the line a hub writes to the client that started it once
 	// its socket accepts requests.
@@ -71,6 +96,13 @@ var (
 	hubWait = 15 * time.Second
 
 	hubRetryPause = 100 * time.Millisecond
+
+	// finalWait is how long the hub waits, after a subscriber disconnected, for
+	// another one to the same thread before it posts the subscriber's `final`.
+	finalWait = 10 * time.Second
+
+	// deliveryWait is how long a delivered reply has to start a turn.
+	deliveryWait = 10 * time.Second
 
 	formTimeout = time.Hour
 )

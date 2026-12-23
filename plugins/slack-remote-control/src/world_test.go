@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +36,8 @@ const (
 	retryWaitEnv    = "SLACK_REMOTE_CONTROL_TEST_RETRY_WAIT"
 	pingIntervalEnv = "SLACK_REMOTE_CONTROL_TEST_PING_INTERVAL"
 	pingTimeoutEnv  = "SLACK_REMOTE_CONTROL_TEST_PING_TIMEOUT"
+	finalWaitEnv    = "SLACK_REMOTE_CONTROL_TEST_FINAL_WAIT"
+	deliveryWaitEnv = "SLACK_REMOTE_CONTROL_TEST_DELIVERY_WAIT"
 )
 
 func TestMain(m *testing.M) {
@@ -47,6 +50,7 @@ func TestMain(m *testing.M) {
 	for name, target := range map[string]*time.Duration{
 		slackTimeoutEnv: &slackTimeout, hubWaitEnv: &hubWait, formTimeoutEnv: &formTimeout,
 		retryWaitEnv: &retryWait, pingIntervalEnv: &pingInterval, pingTimeoutEnv: &pingTimeout,
+		finalWaitEnv: &finalWait, deliveryWaitEnv: &deliveryWait,
 	} {
 		if set, err := time.ParseDuration(os.Getenv(name)); err == nil {
 			*target = set
@@ -73,6 +77,9 @@ type slackCall struct {
 	channel string
 	text    string
 	thread  string // of a chat.postMessage
+	ts      string // of the message that a chat.update rewrites
+	blocks  string // as JSON
+	posted  string // the ts of the message that a chat.postMessage makes
 }
 
 // stubChannel is what the stub says about a channel.
@@ -123,6 +130,8 @@ func (s *slackStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var arguments struct {
 		Channel, Text string
 		Thread        string `json:"thread_ts"`
+		TS            string
+		Blocks        json.RawMessage
 	}
 	if strings.Contains(r.URL.Path, "/conversations.") {
 		arguments.Channel = r.PostFormValue("channel") // empty with a JSON body
@@ -131,12 +140,19 @@ func (s *slackStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	call := slackCall{
 		strings.TrimPrefix(r.URL.Path, "/api/"), strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "),
-		arguments.Channel, arguments.Text, arguments.Thread,
+		arguments.Channel, arguments.Text, arguments.Thread, arguments.TS, string(arguments.Blocks), "",
 	}
 	s.mu.Lock()
+	ts := strconv.Itoa(len(s.calls)+1) + ".0"
+	if call.method == "chat.postMessage" {
+		call.posted = ts
+	}
 	s.calls = append(s.calls, call)
-	count, answer := len(s.calls), s.answer
+	answer := s.answer
 	s.mu.Unlock()
+	if call.ts != "" {
+		ts = call.ts
+	}
 	var given slackAnswer
 	if answer != nil {
 		given = answer(call)
@@ -154,7 +170,7 @@ func (s *slackStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(given.status)
 	}
 	team := call.token[strings.LastIndex(call.token, "-")+1:]
-	body := map[string]any{"ok": true, "team_id": team, "team": "Team " + team, "channel": call.channel, "ts": strconv.Itoa(count) + ".0"}
+	body := map[string]any{"ok": true, "team_id": team, "team": "Team " + team, "channel": call.channel, "ts": ts}
 	switch call.method {
 	case "apps.connections.open":
 		body["url"] = "ws" + strings.TrimPrefix(s.URL, "http") + "/socket/" + team + "?ticket=" + call.token
@@ -300,6 +316,22 @@ func (s *slackStub) deliver(team, message string) {
 	s.sendAll(team, `{"type":"events_api","envelope_id":"`+id+`","payload":{"team_id":"`+team+`","event":`+message+`}}`)
 }
 
+// interact sends the payload of an interaction to a workspace's connections.
+func (s *slackStub) interact(team, payload string) (envelopeID string) {
+	s.mu.Lock()
+	s.sent++
+	id := "envelope-" + strconv.Itoa(s.sent)
+	s.mu.Unlock()
+	s.sendAll(team, `{"type":"interactive","envelope_id":"`+id+`","payload":`+payload+`}`)
+	return id
+}
+
+func (s *slackStub) acknowledged(envelopeID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Contains(s.acks, envelopeID)
+}
+
 // say stores a message in a channel's history and delivers it.
 func (s *slackStub) say(team, channel, message string) {
 	s.change(func() { s.messages[channel] = append(s.messages[channel], message) })
@@ -359,15 +391,19 @@ func newWorld(t *testing.T) *world {
 	w.environ = append(os.Environ(),
 		asProgramEnv+"=1", "HOME="+root, "XDG_CONFIG_HOME="+filepath.Join(root, "c"),
 		"XDG_STATE_HOME="+filepath.Join(root, "s"), slackAPIEnv+"="+w.slack.URL+"/api",
-		"GIT_CEILING_DIRECTORIES="+filepath.Dir(root), retryWaitEnv+"=20ms")
+		"GIT_CEILING_DIRECTORIES="+filepath.Dir(root), retryWaitEnv+"=20ms", enabledEnv+"=")
 	for _, dir := range []string{w.state, filepath.Join(root, "c", programName)} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Cleanup(func() {
-		if w.hubRunning() {
-			_ = syscall.Kill(w.hubPID(), syscall.SIGKILL)
+		// A hub that has just taken the lock has not logged its process ID yet, and
+		// to kill 0 is to kill the tests' own process group.
+		for end := time.Now().Add(patience); w.hubRunning() && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			if pid := w.hubPID(); pid != 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
 		}
 		_ = os.RemoveAll(root)
 	})
@@ -375,6 +411,24 @@ func newWorld(t *testing.T) *world {
 }
 
 func (w *world) set(name, value string) { w.environ = append(w.environ, name+"="+value) }
+
+// checkout returns a git repository of the name given, with remote as its
+// origin when it is new.
+func (w *world) checkout(name, remote string) string {
+	w.t.Helper()
+	dir := filepath.Join(w.root, name)
+	if _, err := os.Stat(dir); err == nil {
+		return dir
+	}
+	for _, args := range [][]string{{"init", "-q", dir}, {"-C", dir, "remote", "add", "origin", remote}} {
+		command := exec.Command("git", args...)
+		command.Env = w.environ
+		if output, err := command.CombinedOutput(); err != nil {
+			w.t.Fatalf("git %v: %s", args, output)
+		}
+	}
+	return dir
+}
 
 func (w *world) config(text string) {
 	w.t.Helper()

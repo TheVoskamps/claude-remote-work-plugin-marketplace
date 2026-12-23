@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -48,7 +49,7 @@ func runPost(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	posted, err := newHubClient(dir).post(to, text)
+	posted, err := newHubClient(dir).message(context.Background(), about(to, opPost, "", text))
 	if err != nil {
 		return err
 	}

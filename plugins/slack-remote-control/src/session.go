@@ -3,20 +3,49 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
 )
 
 const (
 	mcpRevision = "2025-11-25"
 	approveTool = "approve_channel"
+	syncTool    = "sync"      // called by a hook when a turn starts
+	postTool    = "post"      // called by a hook when a turn ends
+	relayTool   = "set_relay" // called by Claude
 
+	// Claude Code takes messages for a session, and verdicts on a tool use, from
+	// a server that declares these capabilities.
+	channelCapability    = "claude/channel"
+	permissionCapability = "claude/channel/permission"
+
+	channelMethod           = "notifications/claude/channel"
+	permissionMethod        = "notifications/claude/channel/permission"
+	permissionRequestMethod = "notifications/claude/channel/permission_request"
+
+	instructions = `Messages from Slack arrive as <channel source="` + channelSource + `" ...>. ` +
+		"A person wrote each of them in this session's Slack thread. What you end a turn with is posted there by itself, so answer as usual."
+
+	notEnabled = programName + ": not enabled for this session"
+)
+
+// signalGrace is how long the end of stdin waits for a signal that was sent just
+// before it.
+const signalGrace = 50 * time.Millisecond
+
+const (
 	rpcParseError     = -32700
 	rpcInvalidRequest = -32600
 	rpcMethodNotFound = -32601
@@ -45,6 +74,12 @@ type rpcRequest struct {
 	Params  any    `json:"params"`
 }
 
+type rpcNotification struct {
+	Version string `json:"jsonrpc"`
+	Method  string `json:"method"`
+	Params  any    `json:"params"`
+}
+
 type rpcAnswer struct {
 	Version string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"` // null when nil
@@ -68,22 +103,64 @@ type sessionServer struct {
 	writing sync.Mutex // held while a message is written
 	out     io.Writer
 
+	// enabled says that the session runs in Slack. Without it only
+	// approve_channel does anything.
+	enabled bool
+	jobs    *jobs         // all that uses talk
+	talk    *conversation // the session's thread
+	syncs   atomic.Int64  // the sync calls that arrived
+
 	mu      sync.Mutex
+	client  *hubClient // set by the first use of the hub
 	asked   int
 	waiting map[string]chan rpcMessage // by the ID of the request to the client
 }
 
-// runSession is the `session` command. It serves until stdin ends.
+// runSession is the `session` command. It serves until stdin ends, or until
+// SIGINT or SIGTERM, with which Claude Code ends a session. Only a signal ends
+// the session's thread too.
 func runSession(args []string, stdin io.Reader, stdout io.Writer) error {
 	if _, err := parseArgs(newFlagSet(sessionSubcommand), args, 0); err != nil {
 		return err
 	}
-	server := &sessionServer{out: stdout, waiting: map[string]chan rpcMessage{}}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+
+	server := &sessionServer{
+		out: stdout, enabled: os.Getenv(enabledEnv) == enabledValue, jobs: newJobs(), waiting: map[string]chan rpcMessage{},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server.talk = newConversation(ctx, server)
+	go server.jobs.run(ctx)
+
+	ended := make(chan error, 1)
+	go func() { ended <- server.serve(stdin) }()
+	select {
+	case <-signals:
+	case err := <-ended:
+		select {
+		case <-signals:
+		case <-time.After(signalGrace):
+			return err
+		}
+	}
+	// Once the jobs have stopped, nothing else uses the conversation.
+	cancel()
+	<-server.jobs.stopped
+	if err := server.talk.end(context.Background()); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "%s: ending the session: %s\n", programName, oneLine(err.Error()))
+	}
+	return nil
+}
+
+// serve handles the lines of stdin until it ends.
+func (s *sessionServer) serve(stdin io.Reader) error {
 	lines := bufio.NewReader(stdin)
 	for {
 		line, err := lines.ReadBytes('\n')
 		if len(bytes.TrimSpace(line)) > 0 || err == nil {
-			server.receive(line)
+			s.receive(line)
 		}
 		if errors.Is(err, io.EOF) {
 			return nil
@@ -114,7 +191,9 @@ func (s *sessionServer) receive(line []byte) {
 	switch {
 	case message.Method != "" && usableID:
 		s.answer(message)
-	case message.Method != "": // A notification, none of which the server needs.
+	case message.Method == permissionRequestMethod:
+		s.receivePermissionRequest(message.Params)
+	case message.Method != "": // A notification that the server does not need.
 	case message.Result != nil || message.Error != nil:
 		s.settle(message)
 	default:
@@ -122,30 +201,71 @@ func (s *sessionServer) receive(line []byte) {
 	}
 }
 
+// tools is the answer to tools/list.
+var tools = []map[string]any{
+	{
+		"name": approveTool,
+		"description": "Ask the person at the terminal, in a dialog, whether a repository may use the Slack channel of its route, " +
+			"and save a yes in config.yml. Use it when a slack-remote-control command says to open the approval dialog.",
+		"inputSchema": map[string]any{
+			"type": "object",
+			"properties": map[string]any{repoFlag: map[string]string{
+				"type":        "string",
+				"description": "The repository, as <host>/<owner>/<repo>. Without it, the one this session started in.",
+			}},
+			"additionalProperties": false,
+		},
+	},
+	{
+		"name":        syncTool,
+		"description": "Called by the plugin's hook when a turn starts. Never call it yourself.",
+		"inputSchema": hookSchema("session_id", "cwd", "session_title"),
+	},
+	{
+		"name":        postTool,
+		"description": "Called by the plugin's hook when a turn ends. Never call it yourself.",
+		"inputSchema": hookSchema("session_id", "cwd", "text", "background_tasks"),
+	},
+	{
+		"name": relayTool,
+		"description": "Set which turns of this session are posted in its Slack thread. Use it when the person asks for all turns, " +
+			"or only those that hold a decision.",
+		"inputSchema": map[string]any{
+			"type": "object",
+			"properties": map[string]any{"level": map[string]any{
+				"type":        "string",
+				"enum":        []string{relayTurns, relayDecisions},
+				"description": relayTurns + " posts every turn, and " + relayDecisions + " only the turns that hold a decision.",
+			}},
+			"required": []string{"level"},
+		},
+	},
+}
+
+func hookSchema(names ...string) map[string]any {
+	properties := map[string]any{}
+	for _, name := range names {
+		properties[name] = map[string]string{"type": "string"}
+	}
+	return map[string]any{"type": "object", "properties": properties}
+}
+
 func (s *sessionServer) answer(request rpcMessage) {
 	switch request.Method {
 	case "initialize":
 		s.reply(request.ID, map[string]any{
 			"protocolVersion": mcpRevision,
-			"capabilities":    map[string]any{"tools": struct{}{}},
-			"serverInfo":      map[string]string{"name": programName, "version": version},
+			"capabilities": map[string]any{
+				"tools":        struct{}{},
+				"experimental": map[string]any{channelCapability: struct{}{}, permissionCapability: struct{}{}},
+			},
+			"serverInfo":   map[string]string{"name": programName, "version": version},
+			"instructions": instructions,
 		})
 	case "ping":
 		s.reply(request.ID, struct{}{})
 	case "tools/list":
-		s.reply(request.ID, map[string]any{"tools": []any{map[string]any{
-			"name": approveTool,
-			"description": "Ask the person at the terminal, in a dialog, whether a repository may use the Slack channel of its route, " +
-				"and save a yes in config.yml. Use it when a slack-remote-control command says to open the approval dialog.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{repoFlag: map[string]string{
-					"type":        "string",
-					"description": "The repository, as <host>/<owner>/<repo>. Without it, the one this session started in.",
-				}},
-				"additionalProperties": false,
-			},
-		}}})
+		s.reply(request.ID, map[string]any{"tools": tools})
 	case "tools/call":
 		var call struct {
 			Name      string          `json:"name"`
@@ -155,20 +275,126 @@ func (s *sessionServer) answer(request rpcMessage) {
 			s.refuse(request.ID, rpcInvalidParams, "the parameters name no tool")
 			return
 		}
-		if call.Name != approveTool {
+		switch call.Name {
+		case approveTool:
+			go func() {
+				text, err := s.approveChannel(call.Arguments)
+				s.replyTool(request.ID, text, err)
+			}()
+		case syncTool, postTool:
+			s.answerHook(request.ID, call.Name, call.Arguments)
+		case relayTool:
+			s.setRelay(request.ID, call.Arguments)
+		default:
 			s.refuse(request.ID, rpcInvalidParams, fmt.Sprintf("there is no tool %q", call.Name))
-			return
 		}
-		go func() {
-			text, err := s.approveChannel(call.Arguments)
-			if err != nil {
-				text = programName + ": " + oneLine(err.Error())
-			}
-			s.reply(request.ID, toolResult{Content: []toolContent{{"text", text}}, IsError: err != nil})
-		}()
 	default:
 		s.refuse(request.ID, rpcMethodNotFound, "method not found")
 	}
+}
+
+// replyTool answers a call by Claude with the tool's text, or with its failure.
+func (s *sessionServer) replyTool(id json.RawMessage, text string, err error) {
+	if err != nil {
+		text = personLine(err.Error())
+	}
+	s.reply(id, toolResult{Content: []toolContent{{"text", text}}, IsError: err != nil})
+}
+
+// personLine is one line that a person or Claude reads.
+func personLine(text string) string { return programName + ": " + oneLine(text) }
+
+// hookCall is the arguments of sync and post.
+type hookCall struct {
+	SessionID       string `json:"session_id"`
+	CWD             string `json:"cwd"`
+	SessionTitle    string `json:"session_title"`
+	Text            string `json:"text"`
+	BackgroundTasks string `json:"background_tasks"` // a JSON array
+}
+
+// answerHook answers a call by one of the plugin's hooks. Claude Code reads the
+// answer as the hook's output, and may hide one that is marked as an error.
+func (s *sessionServer) answerHook(id json.RawMessage, tool string, arguments json.RawMessage) {
+	respond := func(lines []string) {
+		output := struct {
+			SystemMessage string `json:"systemMessage,omitempty"`
+		}{strings.Join(lines, "\n")}
+		text, _ := json.Marshal(output) // A string always encodes.
+		s.reply(id, toolResult{Content: []toolContent{{"text", string(text)}}})
+	}
+	if !s.enabled {
+		respond(nil)
+		return
+	}
+	var call hookCall
+	if err := json.Unmarshal(arguments, &call); err != nil {
+		respond([]string{personLine(fmt.Sprintf("the arguments of %s are wrong: %v", tool, err))})
+		return
+	}
+	if tool == syncTool {
+		s.syncs.Add(1)
+		s.jobs.add(func() { respond(s.talk.sync(call)) })
+		return
+	}
+	s.jobs.add(func() {
+		lines := s.talk.post(call)
+		respond(lines)
+		s.talk.deliverHeld()
+	})
+}
+
+func (s *sessionServer) setRelay(id, arguments json.RawMessage) {
+	if !s.enabled {
+		s.replyTool(id, notEnabled, nil)
+		return
+	}
+	var call struct {
+		Level string `json:"level"`
+	}
+	if err := json.Unmarshal(arguments, &call); err != nil {
+		s.replyTool(id, "", fmt.Errorf("the arguments of %s are wrong: %w", relayTool, err))
+		return
+	}
+	if !isRelayLevel(call.Level) {
+		s.replyTool(id, "", errRelayLevel(call.Level))
+		return
+	}
+	s.jobs.add(func() {
+		err := s.talk.setRelay(call.Level)
+		s.replyTool(id, fmt.Sprintf("The relay level of this session is now %s.", call.Level), err)
+	})
+}
+
+func (s *sessionServer) receivePermissionRequest(params json.RawMessage) {
+	if !s.enabled {
+		return
+	}
+	var asked permissionRequest
+	if err := json.Unmarshal(params, &asked); err != nil || asked.ID == "" {
+		_, _ = fmt.Fprintf(os.Stderr, "%s: a permission request has no usable parameters\n", programName)
+		return
+	}
+	s.jobs.add(func() { s.talk.askPermission(asked) })
+}
+
+func (s *sessionServer) notify(method string, params any) {
+	s.write(rpcNotification{Version: "2.0", Method: method, Params: params})
+}
+
+// hub returns the session's client of the hub, which is one for the whole
+// session.
+func (s *sessionServer) hub() (*hubClient, error) {
+	dir, err := stateDir()
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client == nil {
+		s.client = newHubClient(dir)
+	}
+	return s.client, nil
 }
 
 func (s *sessionServer) reply(id json.RawMessage, result any) {
@@ -247,24 +473,58 @@ func (s *sessionServer) approveChannel(arguments json.RawMessage) (string, error
 	if err != nil {
 		return "", err
 	}
-	dir, err := stateDir()
+	answer, shown, err := s.approve(of)
 	if err != nil {
 		return "", err
 	}
-	hub := newHubClient(dir)
+	if answer == notApproved {
+		return "not approved", nil
+	}
+	if s.enabled {
+		// The session's stream is then no longer the one with the old approval.
+		done := make(chan struct{})
+		s.jobs.add(func() {
+			s.talk.approved(of)
+			close(done)
+		})
+		select {
+		case <-done:
+		case <-s.jobs.stopped:
+		}
+	}
+	is := spokenVisibility(shown.Visibility)
+	if answer == alreadyApproved {
+		return fmt.Sprintf("already approved: `%s`, %s", shown.Name, is), nil
+	}
+	return fmt.Sprintf("approved: `%s`, %s, for %s", shown.Name, is, of.key), nil
+}
+
+// approval is what came of asking for one.
+type approval int
+
+const (
+	notApproved     approval = iota // the person said no
+	newlyApproved                   // the person said yes, and config.yml says so
+	alreadyApproved                 // nothing was asked
+)
+
+// approve asks the person to approve a route's channel as it is now, unless it
+// is what they approved before. It returns the channel as the dialog showed it.
+func (s *sessionServer) approve(of route) (approval, channelRecord, error) {
+	hub, err := s.hub()
+	if err != nil {
+		return notApproved, channelRecord{}, err
+	}
 	shown, err := hub.channel(of)
 	if err != nil {
-		return "", err
+		return notApproved, channelRecord{}, err
 	}
 	if of.isApproved() && of.record.matches(shown) {
-		return fmt.Sprintf("already approved: `%s`, %s", shown.Name, spokenVisibility(shown.Visibility)), nil
+		return alreadyApproved, shown, nil
 	}
 	yes, err := s.ask(approvalQuestion(of, shown))
-	if err != nil {
-		return "", err
-	}
-	if !yes {
-		return "not approved", nil
+	if err != nil || !yes {
+		return notApproved, shown, err
 	}
 	// Only the time comes from after the yes. The name and visibility stay those
 	// the person saw, so the hub stops a channel that changed during the dialog.
@@ -273,9 +533,19 @@ func (s *sessionServer) approveChannel(arguments json.RawMessage) (string, error
 		err = saveApproval(of, channelRecord{Name: shown.Name, Visibility: shown.Visibility, At: now.At})
 	}
 	if err != nil {
-		return "", fmt.Errorf("the approval was not saved: %w", err)
+		return notApproved, shown, fmt.Errorf("the approval was not saved: %w", err)
 	}
-	return fmt.Sprintf("approved: `%s`, %s, for %s", shown.Name, spokenVisibility(shown.Visibility), of.key), nil
+	return newlyApproved, shown, nil
+}
+
+// projectRepository returns the repository of the directory that the session
+// started in.
+func projectRepository() (repository, error) {
+	dir := os.Getenv(projectDirEnv)
+	if !filepath.IsAbs(dir) {
+		return repository{}, fmt.Errorf("finding the repository without `repo` needs %s, which is %q and not an absolute path", projectDirEnv, dir)
+	}
+	return originRepository(dir)
 }
 
 // sessionRoute returns the route of the repository that the tool's arguments
@@ -295,10 +565,8 @@ func sessionRoute(arguments json.RawMessage) (route, error) {
 	var err error
 	if given.Repo != nil {
 		repo, err = parseRepoArgument(*given.Repo)
-	} else if dir := os.Getenv(projectDirEnv); filepath.IsAbs(dir) {
-		repo, err = originRepository(dir)
 	} else {
-		err = fmt.Errorf("finding the repository without `repo` needs %s, which is %q and not an absolute path", projectDirEnv, dir)
+		repo, err = projectRepository()
 	}
 	if err != nil {
 		return route{}, err
