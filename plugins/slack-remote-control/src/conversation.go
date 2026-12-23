@@ -470,8 +470,8 @@ func isChannelChanged(err error) (string, bool) {
 	return strings.TrimSuffix(failure.Message, "; "+askForDialog), true
 }
 
-// note keeps a line for the person when err is another failure of its kind than
-// the last one, or none was there, and returns err.
+// note keeps a line for the person when no kind of failure has the cause err yet,
+// and returns err. Once the server exits it keeps none.
 func (c *conversation) note(kind string, err error) error {
 	switch {
 	case err == nil:

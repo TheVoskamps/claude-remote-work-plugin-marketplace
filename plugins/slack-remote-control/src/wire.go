@@ -40,7 +40,7 @@ const (
 	// codeSendAgain promises that the hub did not carry out the request: a post
 	// did not reach Slack, and a subscribe opened no stream. A client sends the
 	// request again on it, and on codeProtocolMismatch from a hub of a lower
-	// version, and on no other code.
+	// version. On other codes only a session repeats a subscribe.
 	codeSendAgain = "send-again"
 )
 

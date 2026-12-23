@@ -370,7 +370,7 @@ func (c *hubClient) readFailure(response *http.Response, body []byte) error {
 
 // startHub starts this program as a hub that outlives it. It reports whether
 // the hub is ready; false without an error means that another hub holds the
-// lock.
+// lock or that one of a higher version has to run.
 func (c *hubClient) startHub(deadline time.Time) (ready bool, err error) {
 	executable, err := os.Executable()
 	if err != nil {

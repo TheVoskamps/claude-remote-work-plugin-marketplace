@@ -62,8 +62,8 @@ type hub struct {
 	leaveWhenAlone bool // the starting client's pair was missing or refused
 }
 
-// errSuperseded means that a hub of a higher version has run, so that this one
-// must not.
+// errSuperseded means that a hub of a higher version has to run, so that this
+// one must not.
 var errSuperseded = errors.New("a newer version has taken over")
 
 // runHub is the `hub` command. It reports to the client that started it on
