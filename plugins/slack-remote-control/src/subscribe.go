@@ -124,8 +124,10 @@ func (h *hub) register(sub *subscription) {
 }
 
 // unregister removes a subscription. With gone set, its client disconnected: its
-// `final` is then posted, unless somebody else is subscribed to the thread or
-// subscribes within finalWait. Its caller is an open request.
+// `final` is then posted after finalWait. It is not posted when somebody else is
+// subscribed to the thread or subscribes within that time, when an `end` for the
+// thread arrives before it is due, when the channel has changed, or when the hub
+// drains. The caller of unregister is an open request.
 func (h *hub) unregister(sub *subscription, gone bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -160,8 +162,8 @@ func (h *hub) dropFinal(of thread) {
 	}
 }
 
-// postFinal posts a `final` after finalWait, unless it is dropped before. Its
-// caller has counted it as an open request.
+// postFinal posts a `final` after finalWait, unless it is dropped or the hub
+// drains before. Its caller has counted it as an open request.
 func (h *hub) postFinal(ctx context.Context, waiting *waitingFinal, request *hubRequest) {
 	defer h.leave()
 	defer waiting.cancel()

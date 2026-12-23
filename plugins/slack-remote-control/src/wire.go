@@ -20,8 +20,8 @@ type hubRequest struct {
 	Final     *finalReply     `json:"final,omitempty"`
 }
 
-// finalReply is what the hub posts in a subscriber's thread when the subscriber
-// disconnects and nobody subscribes to the thread again.
+// finalReply is what a subscriber asks the hub to post in its thread after it
+// disconnects. hub.unregister states when the hub does not post it.
 type finalReply struct {
 	Text string `json:"text"`
 }
