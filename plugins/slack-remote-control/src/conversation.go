@@ -34,8 +34,8 @@ const (
 	stoppedEnding = "Slack is stopped for this session; " + askForDialog
 )
 
-// errPaused means that nothing may reach Slack, since the channel is not
-// approved. The dialog tells the person, so no line does.
+// errPaused means that the session is paused and posts nothing. startPause sees to
+// what the person is told of a pause, so this error is never given to note.
 var errPaused = errors.New("slack is stopped for this session until its channel is approved; " + askForDialog)
 
 // The kinds of failure. The person reads a failure once for as long as its kind
@@ -45,6 +45,7 @@ const (
 	postFailure   = "post"
 	updateFailure = "update"
 	streamFailure = "stream"
+	eventFailure  = "event"
 	stateFailure  = "state"
 )
 
@@ -58,7 +59,7 @@ type conversation struct {
 	settings *config     // as the last call read it
 	lines    []string    // for the person, at the next hook call
 	causes   map[string]string
-	pause    *pause // nil while the channel is approved
+	pause    *pause // nil while the session is not paused
 	saidNo   bool   // the person was told that Slack stays stopped
 	saidWhy  bool   // the person was told of a dialog that could not be shown
 
@@ -79,9 +80,12 @@ type currentSession struct {
 
 	turnOpen bool
 	stream   *threadStream // nil while nothing is subscribed or tries to be
-	seen     string        // the newest reply that arrived
-	settled  string        // the newest reply that was delivered or taken as a verdict
 	held     []personReply
+
+	// Each is the ts of a reply, or of a post of the session's own before which no
+	// reply counts: the root message, or the one that ends a pause.
+	seen    string // the newest that arrived; a new subscription starts after it
+	settled string // the newest that was delivered, taken as a verdict or dropped
 
 	unposted []permissionRequest // waiting for the thread
 	pending  []pendingPermission
@@ -94,7 +98,9 @@ type threadStream struct {
 	approved channelRecord
 }
 
-// pause is the time in which the route's channel is not approved.
+// pause is the time in which the session posts nothing. It starts when the route's
+// channel turns out not to be approved. Once the channel is approved again, it
+// lasts until the thread, if there is one, was told.
 type pause struct {
 	of   route // as it was when the pause started
 	over bool  // the channel is approved again, and only the thread was not told yet
@@ -129,7 +135,7 @@ func newConversation(ctx context.Context, server *sessionServer) *conversation {
 func (c *conversation) sync(call hookCall) []string {
 	c.begin(call)
 	c.turnOpen = true
-	if call.SessionTitle != "" {
+	if call.SessionTitle != "" && call.SessionTitle != titlePlaceholder {
 		c.title = oneLine(call.SessionTitle)
 	}
 	if c.prepare() == nil {
@@ -634,10 +640,12 @@ func (c *conversation) follow(ctx context.Context, hub *hubClient, request hubRe
 		switch event.name {
 		case eventMessage:
 			var reply personReply
-			if json.Unmarshal(event.data, &reply) == nil {
-				request.After = newestTS(request.After, reply.TS)
-				add(func() { c.receiveReply(reply) })
+			if err := json.Unmarshal(event.data, &reply); err != nil {
+				add(func() { _ = c.note(eventFailure, fmt.Errorf("reading a reply from Slack: %w", err)) })
+				return
 			}
+			request.After = newestTS(request.After, reply.TS)
+			add(func() { c.receiveReply(reply) })
 		case eventInteractive:
 			add(func() { c.receiveClick(event.data) })
 		case eventLost:
@@ -733,9 +741,10 @@ func (c *conversation) deliver(reply personReply) {
 	})
 }
 
-// settle records that a reply was delivered, taken as a verdict or dropped. The
-// session's file never names one that is newer than a held reply, which a
-// resumed session has still to get.
+// settle records that a reply was delivered, taken as a verdict or dropped, or
+// that no reply before a post of the session's own counts. The session's file
+// never names a ts that is newer than a held reply, which a resumed session has
+// still to get.
 func (c *conversation) settle(ts string) {
 	c.settled = newestTS(c.settled, ts)
 	last := c.settled
@@ -780,7 +789,11 @@ func (c *conversation) receiveClick(payload []byte) {
 			Value    string `json:"value"`
 		} `json:"actions"`
 	}
-	if json.Unmarshal(payload, &click) != nil || click.Type != "block_actions" {
+	if err := json.Unmarshal(payload, &click); err != nil {
+		_ = c.note(eventFailure, fmt.Errorf("reading a click from Slack: %w", err))
+		return
+	}
+	if click.Type != "block_actions" {
 		return
 	}
 	for _, action := range click.Actions {

@@ -387,7 +387,7 @@ func TestSessionThread(t *testing.T) {
 	w := conversing(t)
 	w.config("thread-prefix: lap<top\n" + w.readConfig())
 	c := w.remote("C1")
-	silent(t, c.sync("s1", ""))
+	silent(t, c.sync("s1", titlePlaceholder))
 	host, _ := os.Hostname()
 	thread := w.roots(1)[0]
 	if want := "*lap&lt;top: demo*\ndemo · " + host; thread.text != want || thread.channel != "C1" {
@@ -408,6 +408,7 @@ func TestSessionThread(t *testing.T) {
 
 	silent(t, c.sync("s1", "new name"))
 	silent(t, c.sync("s1", ""))
+	silent(t, c.sync("s1", titlePlaceholder))
 	silent(t, c.hook(postTool, map[string]string{"session_id": "s1", "cwd": "/other", "text": "", "background_tasks": ""}))
 	if got := w.slack.made("chat.update"); len(got) != 1 || got[0].ts != thread.posted || got[0].channel != "C1" ||
 		got[0].text != "*lap&lt;top: new name*\ndemo · "+host {
@@ -653,6 +654,27 @@ func TestPermissionPrompts(t *testing.T) {
 	w.answers("C1", thread, "yes qrstu")
 	c.gets("yes qrstu")
 	rewritten(updates, message.posted, "Answered at the terminal: Edit")
+}
+
+func TestUnreadableClickReachesThePerson(t *testing.T) {
+	t.Parallel()
+	w := conversing(t)
+	c := w.remote("C1")
+	silent(t, c.sync("s1", ""))
+	thread := w.roots(1)[0].posted
+	c.requestPermission("abcde", "Bash", "", "")
+	eventually(t, "the prompt is posted", func() bool { return len(w.inThread(thread)) == 1 })
+	w.followed(1)
+	w.slack.interact("T1", `{"type":"block_actions", "user":"U7", "channel":{"id":"C1"}, "message":{"ts":"1.0","thread_ts":"`+thread+`"}}`)
+	var line string
+	eventually(t, "the person is told", func() bool {
+		line = c.sync("s1", "")
+		return line != ""
+	})
+	says(t, line, "reading a click from Slack")
+	w.clicks("U7", "C1", thread, allowAction, "abcde")
+	c.verdict("abcde", "allow")
+	silent(t, c.sync("s1", ""))
 }
 
 func TestSessionEnd(t *testing.T) {
@@ -1145,7 +1167,7 @@ func TestShippedHooks(t *testing.T) {
 	}
 	want := map[string]hook{
 		"UserPromptSubmit": {"mcp_tool", channelSource, syncTool, map[string]string{
-			"session_id": "${session_id}", "cwd": "${cwd}", "session_title": "${session_title}",
+			"session_id": "${session_id}", "cwd": "${cwd}", "session_title": titlePlaceholder,
 		}},
 		"Stop": {"mcp_tool", channelSource, postTool, map[string]string{
 			"session_id": "${session_id}", "cwd": "${cwd}", "text": "${last_assistant_message}", "background_tasks": "${background_tasks}",

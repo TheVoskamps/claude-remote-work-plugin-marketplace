@@ -45,6 +45,10 @@ const (
 	enabledEnv   = "SLACK_REMOTE_CONTROL"
 	enabledValue = "1"
 
+	// titlePlaceholder is what hooks.json gives as the session's title. One that
+	// arrives as it stands there was not filled in, and is no title.
+	titlePlaceholder = "${session_title}"
+
 	// The names by which Claude Code knows the session server and the plugin.
 	channelSource = "plugin:slack-remote-control:slack"
 	pluginID      = "slack-remote-control@thevoskamps-remote-work"
