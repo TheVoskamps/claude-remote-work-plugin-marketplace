@@ -53,7 +53,7 @@ type route struct {
 	key        string // as config.yml writes it
 	workspace  string
 	channel    string
-	relay      string // empty when the top-level level applies
+	relay      string // empty when the route sets none
 	approvedID string // the channel that record is about
 	record     channelRecord
 }

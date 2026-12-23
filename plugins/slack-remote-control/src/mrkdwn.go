@@ -31,8 +31,8 @@ var (
 	linkPattern    = regexp.MustCompile(`^\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(((?:[^\s()]|\([^\s()]*\))+)(?:\s+"[^"]*")?\)`)
 )
 
-// toMrkdwn converts GitHub-flavoured Markdown to Slack's mrkdwn. Fenced code
-// blocks and code spans stay as they are.
+// toMrkdwn converts GitHub-flavoured Markdown to Slack's mrkdwn, line by line. It
+// converts no line of a fenced code block.
 func toMrkdwn(markdown string) string {
 	lines := strings.Split(markdown, "\n")
 	fence := ""
@@ -103,8 +103,8 @@ func inlineToMrkdwn(text string, bold bool) string {
 	return converted.String()
 }
 
-// boldText returns what stands between the ** that text starts with and the next
-// one outside a code span, or an empty text.
+// boldText returns the bold text between the ** that text starts with and the **
+// that ends it, or an empty text when there is none.
 func boldText(text string) string {
 	if !strings.HasPrefix(text, "**") || len(text) == 2 || strings.ContainsRune(" \t*", rune(text[2])) {
 		return ""

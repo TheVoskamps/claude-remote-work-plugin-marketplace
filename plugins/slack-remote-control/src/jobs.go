@@ -9,7 +9,7 @@ import (
 type jobs struct {
 	mu      sync.Mutex
 	waiting []func()
-	added   chan struct{} // has an item when jobs may wait
+	added   chan struct{} // gets an item with each job, unless it holds one
 	stopped chan struct{} // closed once run has returned
 }
 

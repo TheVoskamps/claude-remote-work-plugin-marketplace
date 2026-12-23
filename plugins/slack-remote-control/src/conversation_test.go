@@ -83,7 +83,7 @@ func (c *claude) tool(name string, arguments map[string]string) (result func() (
 	}
 }
 
-// hook calls sync or post and returns the line it has for the person.
+// hook calls sync or post and returns what it has for the person.
 func (c *claude) hook(name string, arguments map[string]string) string {
 	c.t.Helper()
 	text, failed := c.tool(name, arguments)()
@@ -105,7 +105,7 @@ func (c *claude) sync(id, title string) string {
 	return c.hook(syncTool, map[string]string{"session_id": id, "cwd": workDir, "session_title": title})
 }
 
-// post ends a turn. Its tasks are the JSON array of the work that still runs.
+// post ends a turn. tasks is what the hook gives as background_tasks.
 func (c *claude) post(id, text, tasks string) string {
 	c.t.Helper()
 	return c.hook(postTool, map[string]string{"session_id": id, "cwd": workDir, "text": text, "background_tasks": tasks})
@@ -153,7 +153,7 @@ func (c *claude) verdict(id, behavior string) {
 	}
 }
 
-// none checks that no message of the method came or comes soon.
+// none checks that no message of the methods waits to be read or comes soon.
 func (c *claude) none(methods ...string) {
 	c.t.Helper()
 	time.Sleep(200 * time.Millisecond)
@@ -257,8 +257,9 @@ func (w *world) holds(thread string, texts ...string) {
 	}
 }
 
-// followed waits until the hub has opened that many streams. For each it reads
-// the thread and then checks the channel, as it does before each message.
+// followed waits until the hub has read threads that many times, and has checked
+// channels as often beside a check for each message. It reads the thread and then
+// checks the channel each time it starts to feed a stream over a connection.
 func (w *world) followed(times int) {
 	w.t.Helper()
 	eventually(w.t, fmt.Sprintf("the hub opens %d streams", times), func() bool {
@@ -284,7 +285,7 @@ func (w *world) clicks(user, channel, thread, action, id string) (envelopeID str
 }
 
 // approvals makes Slack's clock agree with the times of the stub's messages, so
-// that an approval from now on is newer than each of them.
+// that an approval from now on is newer than each message so far.
 func (w *world) approvals() {
 	w.slack.change(func() { w.slack.date = time.Unix(int64(len(w.slack.calls)+1), 0) })
 }
@@ -912,7 +913,7 @@ func (c *claude) asked() (question string, answer func(string)) {
 	return c.dialog(c.await(isMethod("elicitation/create")))
 }
 
-// before are the texts in the thread of a session that is paused.
+// before returns the texts in the thread of a pausedSession, and more after them.
 func before(more ...string) []string {
 	return append([]string{`Permission requested: Bash. Reply "yes abcde" or "no abcde".`, heldText, renamedNotice}, more...)
 }

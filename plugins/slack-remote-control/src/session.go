@@ -103,12 +103,12 @@ type sessionServer struct {
 	writing sync.Mutex // held while a message is written
 	out     io.Writer
 
-	// enabled says that the session runs in Slack. Without it only
-	// approve_channel does anything.
+	// enabled says that the session runs in Slack. Without it approve_channel is
+	// the only tool that does more than answer.
 	enabled bool
-	jobs    *jobs         // all that uses talk
+	jobs    *jobs         // all that uses talk while they run
 	talk    *conversation // the session's thread
-	syncs   atomic.Int64  // the sync calls that arrived
+	syncs   atomic.Int64  // the sync calls that were given to jobs
 
 	mu      sync.Mutex
 	client  *hubClient // set by the first use of the hub
@@ -117,8 +117,8 @@ type sessionServer struct {
 }
 
 // runSession is the `session` command. It serves until stdin ends, or until
-// SIGINT or SIGTERM, with which Claude Code ends a session. Only a signal ends
-// the session's thread too.
+// SIGINT or SIGTERM, with which Claude Code ends a session. After a signal it also
+// ends the conversation, which the end of stdin alone does not.
 func runSession(args []string, stdin io.Reader, stdout io.Writer) error {
 	if _, err := parseArgs(newFlagSet(sessionSubcommand), args, 0); err != nil {
 		return err
@@ -310,7 +310,7 @@ type hookCall struct {
 	CWD             string `json:"cwd"`
 	SessionTitle    string `json:"session_title"`
 	Text            string `json:"text"`
-	BackgroundTasks string `json:"background_tasks"` // a JSON array
+	BackgroundTasks string `json:"background_tasks"` // a JSON array, or a text that names no work
 }
 
 // answerHook answers a call by one of the plugin's hooks. Claude Code reads the
@@ -382,8 +382,7 @@ func (s *sessionServer) notify(method string, params any) {
 	s.write(rpcNotification{Version: "2.0", Method: method, Params: params})
 }
 
-// hub returns the session's client of the hub, which is one for the whole
-// session.
+// hub returns the server's client of the hub, which is the same one on every call.
 func (s *sessionServer) hub() (*hubClient, error) {
 	dir, err := stateDir()
 	if err != nil {
@@ -481,7 +480,7 @@ func (s *sessionServer) approveChannel(arguments json.RawMessage) (string, error
 		return "not approved", nil
 	}
 	if s.enabled {
-		// The session's stream is then no longer the one with the old approval.
+		// The answer waits for the session to act on the approval.
 		done := make(chan struct{})
 		s.jobs.add(func() {
 			s.talk.approved(of)
@@ -503,13 +502,14 @@ func (s *sessionServer) approveChannel(arguments json.RawMessage) (string, error
 type approval int
 
 const (
-	notApproved     approval = iota // the person said no
+	notApproved     approval = iota // the person said no, or an error came with it
 	newlyApproved                   // the person said yes, and config.yml says so
 	alreadyApproved                 // nothing was asked
 )
 
 // approve asks the person to approve a route's channel as it is now, unless it
-// is what they approved before. It returns the channel as the dialog showed it.
+// is what they approved before. Without an error, it also returns the channel as
+// it was before any dialog.
 func (s *sessionServer) approve(of route) (approval, channelRecord, error) {
 	hub, err := s.hub()
 	if err != nil {

@@ -31,7 +31,8 @@ func (o olderClients) serves(hub, client string) bool {
 	return major == hubMajor && (o.sameMajor || hubMinor-minor <= o.minors)
 }
 
-// oldest returns the oldest version that a hub of version hub serves.
+// oldest returns the lowest major and minor version that a hub of version hub
+// serves, with the patch version 0.
 func (o olderClients) oldest(hub string) string {
 	major, minor := majorMinor(hub)
 	if o.sameMajor {

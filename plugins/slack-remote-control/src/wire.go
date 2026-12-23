@@ -16,12 +16,12 @@ type hubRequest struct {
 	Blocks    json.RawMessage `json:"blocks,omitempty"`
 	ThreadTS  string          `json:"thread_ts,omitempty"`
 	TS        string          `json:"ts,omitempty"`    // the message to update
-	After     string          `json:"after,omitempty"` // the newest reply a subscriber has seen
+	After     string          `json:"after,omitempty"` // a subscriber gets only replies newer than this, if given
 	Final     *finalReply     `json:"final,omitempty"`
 }
 
-// finalReply is what a subscriber asks the hub to post in its thread after it
-// disconnects. hub.unregister states when the hub does not post it.
+// finalReply is what a subscriber asks the hub to post in its thread should it
+// disconnect and nobody subscribe to the thread again.
 type finalReply struct {
 	Text string `json:"text"`
 }
@@ -38,9 +38,8 @@ const (
 	// the request's approved record says.
 	codeChannelChanged = "channel-changed"
 	// codeSendAgain promises that the hub did not carry out the request: a post
-	// did not reach Slack, and a subscribe opened no stream. A client sends the
-	// request again on it, and on codeProtocolMismatch from a hub of a lower
-	// version. On other codes only a session repeats a subscribe.
+	// did not reach Slack, and a subscribe opened no stream. A client may send the
+	// request again on it.
 	codeSendAgain = "send-again"
 )
 

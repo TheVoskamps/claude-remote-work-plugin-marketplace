@@ -50,8 +50,8 @@ type hubClient struct {
 	starter string // tells a hub this client started that it did
 	http    *http.Client
 
-	// refused is set once a hub of a higher version refused this client, which
-	// then sends nothing more.
+	// refused is set once a hub that does not make way refused this client for its
+	// version. The client then sends nothing more.
 	refused atomic.Pointer[versionRefusal]
 }
 
@@ -120,8 +120,9 @@ func (c *hubClient) firstReply(to route, threadTS string) (string, error) {
 }
 
 // follow carries out a subscribe request, starting a hub when there is none. It
-// calls opened once the hub streams, and then handle with every event. It
-// returns when the stream ends, ctx ends or the hub refuses the request.
+// calls opened once the hub streams, and then handle with every event but the one
+// that the channel changed, which it returns as its error. It does not subscribe
+// again after the stream has ended.
 func (c *hubClient) follow(ctx context.Context, request hubRequest, opened func(), handle func(hubEvent)) error {
 	read := func(body io.Reader) error {
 		opened()
@@ -142,10 +143,10 @@ func isSendAgain(err error) bool {
 	return errors.As(err, &failure) && failure.Code == codeSendAgain
 }
 
-// persist sends a request until a hub has carried it out or ctx ends, starting a
-// hub when there is none. It sends a request that a hub took again only after an
-// error for which again returns true, and one that a hub of a lower version
-// refused until a hub of this version takes it.
+// persist sends a request, starting a hub when there is none. It sends the request
+// again when no hub took it, when a hub of a lower version refused it, and after
+// an error for which again returns true. It gives up on any other error, when ctx
+// ends and when no hub takes the request in time.
 func (c *hubClient) persist(ctx context.Context, request hubRequest, read func(io.Reader) error, again func(error) bool) error {
 	deadline := time.Now().Add(hubWait)
 	for {
@@ -222,9 +223,10 @@ func errHubWait() error {
 
 // send makes one request and calls read with the body of a successful answer. A
 // hub must take the request before deadline; its answer may take any time, until
-// ctx ends. The error is errNoHub or errNotTaken when the hub did not get the
-// request, wraps errNoAnswer when a hub took it and went away, wraps a
-// *wireError when the hub answered with a failure, and is otherwise read's own.
+// ctx ends. After errNoHub and errNotTaken no hub has taken the request, and
+// another try can succeed. The error wraps errNoAnswer when a hub took the request
+// and no whole answer came, and a *wireError when the hub refused the request or
+// has refused this client before. An error of read is returned as it is.
 func (c *hubClient) send(ctx context.Context, request hubRequest, deadline time.Time, read func(io.Reader) error) error {
 	if refused := c.refused.Load(); refused != nil {
 		return refused
@@ -351,8 +353,8 @@ func readEvent(lines *bufio.Reader) (hubEvent, error) {
 	}
 }
 
-// readFailure returns the failure that the hub answered with. After one for a
-// version below the hub's, the client sends nothing more.
+// readFailure returns the failure that the hub answered with. It sets c.refused on
+// a refusal for the client's version by a hub that does not make way.
 func (c *hubClient) readFailure(response *http.Response, body []byte) error {
 	var failed errorBody
 	if err := json.Unmarshal(body, &failed); err != nil || failed.Error == nil {

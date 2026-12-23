@@ -27,7 +27,7 @@ type subscription struct {
 	threadTS  string
 	approved  channelRecord
 	stop      context.CancelFunc // ends the stream, or the wait for it
-	arrived   chan struct{}      // has an item when items may be held
+	arrived   chan struct{}      // gets an item with each held one, unless it has one
 
 	final string // what to post when the subscriber disconnects, or empty; guarded by the hub's mu
 
@@ -123,11 +123,9 @@ func (h *hub) register(sub *subscription) {
 	h.dropFinal(sub.thread())
 }
 
-// unregister removes a subscription. With gone set, its client disconnected: its
-// `final` is then posted after finalWait. It is not posted when somebody else is
-// subscribed to the thread or subscribes within that time, when an `end` for the
-// thread arrives before it is due, when the channel has changed, or when the hub
-// drains. The caller of unregister is an open request.
+// unregister removes a subscription. With gone set, its client disconnected, and
+// its `final` is left to postFinal unless the thread has another subscriber or the
+// hub drains. The caller of unregister is an open request.
 func (h *hub) unregister(sub *subscription, gone bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -162,8 +160,8 @@ func (h *hub) dropFinal(of thread) {
 	}
 }
 
-// postFinal posts a `final` after finalWait, unless it is dropped or the hub
-// drains before. Its caller has counted it as an open request.
+// postFinal tries to post a `final` after finalWait, unless it is dropped or the
+// hub drains before. Its caller has counted it as an open request.
 func (h *hub) postFinal(ctx context.Context, waiting *waitingFinal, request *hubRequest) {
 	defer h.leave()
 	defer waiting.cancel()
@@ -179,12 +177,12 @@ func (h *hub) postFinal(ctx context.Context, waiting *waitingFinal, request *hub
 	}
 	h.mu.Unlock()
 	if due {
-		_, _ = h.post(h.drained, request) // It logs its failure.
+		_, _ = h.post(h.drained, request) // Nobody waits for the outcome.
 	}
 }
 
-// dropFinals makes sure that no `final` is posted in a thread for its present
-// and past subscribers.
+// dropFinals drops the `final` that waits for a thread, if any, and those of the
+// thread's present subscribers.
 func (h *hub) dropFinals(of thread) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -244,7 +242,7 @@ func (h *hub) postNotice(workspace, channel, threadTS, text string) {
 // stream is the answer to one subscribe request.
 type stream struct {
 	w       http.ResponseWriter
-	ended   context.Context // done once the stream has to end
+	ended   context.Context // the stream has to end once this is done
 	request *hubRequest
 	pair    tokenPair
 	sub     *subscription
@@ -253,14 +251,13 @@ type stream struct {
 	sent    map[string]bool // the replies sent, by their time
 
 	release  func() bool // keeps the end of ended from reaching w; set once answered
-	answered bool        // the client has its 200 answer
-	broken   bool        // a write failed, so the client is gone
-	lost     bool        // the client was told that the connection to Slack is lost
+	answered bool        // answer was called
+	broken   bool        // a write failed
+	lost     bool        // eventLost was written, and eventReestablished not since
 }
 
-// subscribe streams what happens in a thread until the channel changes, Slack
-// asks for a new connection, a check of the channel fails, the hub drains or the
-// client leaves. It returns a failure only when it has not answered yet.
+// subscribe streams what happens in a thread until the stream has to end. It
+// returns a failure only when it has not answered yet.
 func (h *hub) subscribe(w http.ResponseWriter, client context.Context, request *hubRequest) *wireError {
 	ctx, cancel := context.WithCancel(client)
 	defer cancel()
@@ -294,8 +291,7 @@ func (h *hub) subscribe(w http.ResponseWriter, client context.Context, request *
 }
 
 // feed feeds a stream over the workspace's Slack connections, one after the
-// other. It returns when the stream has to end, with an error when that is a
-// failure.
+// other. It returns when the stream has to end. Its error, if any, is why.
 func (h *hub) feed(ctx context.Context, s *stream) error {
 	var err error
 	if s.pair, err = h.storedPair(s.request.Workspace); err != nil {
@@ -331,8 +327,9 @@ func (h *hub) feed(ctx context.Context, s *stream) error {
 }
 
 // feedOver feeds a stream over one Slack connection: the thread's history, and
-// then what happens live. It answers the client first when that has no answer
-// yet. Its error is that Slack refused a call or that the channel changed.
+// then what happens live. It answers a client that has no answer yet before it
+// sends the first item. Its error is that Slack refused a call or that the channel
+// changed.
 func (h *hub) feedOver(ctx context.Context, open *session, s *stream) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -451,11 +448,10 @@ func (h *hub) outlast(ctx context.Context, request *hubRequest, doing string, ca
 	}
 }
 
-// sendItems sends the history and then what the subscription collects. It checks
-// the channel before each item that the subscription collects; the caller has
-// checked it for the history. It returns once ctx has ended, a check has failed
-// or the client is gone. A client that sees the stream end gets the replies it
-// lacks by subscribing again, except after the event that the channel changed.
+// sendItems sends what the stream wants of the history, and then of what the
+// subscription collects. It checks the channel before it sends an item that the
+// subscription collected; the caller has checked it for the history. It returns
+// once ctx has ended, a check has failed or a write has failed.
 func (h *hub) sendItems(ctx context.Context, s *stream, history []streamItem) {
 	for _, item := range history {
 		if ctx.Err() != nil || s.broken {

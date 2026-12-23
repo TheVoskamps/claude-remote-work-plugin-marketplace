@@ -36,7 +36,7 @@ type hub struct {
 	idleTimeout  time.Duration
 	olderClients olderClients
 	starter      string
-	log          *log.Logger // a value the hub did not write itself is logged with %q, which keeps an event on one line
+	log          *log.Logger // a text from a client or Slack that can hold a line break is logged with %q
 	listener     net.Listener
 
 	channels turns // one post at a time per channel
@@ -52,7 +52,7 @@ type hub struct {
 	openings       map[string]*opening // by workspace; nil while nothing connects
 	subscriptions  map[*subscription]bool
 	finals         map[thread]*waitingFinal
-	suspended      map[thread]bool // the threads told that their session's version is not served
+	suspended      map[thread]bool // the threads that get no other notice that a version is not served
 	draining       bool
 	open           int // open requests and messages the hub itself has still to post
 	connections    int
@@ -67,8 +67,8 @@ type hub struct {
 var errSuperseded = errors.New("a newer version has taken over")
 
 // runHub is the `hub` command. It reports to the client that started it on
-// stdout: hubReady, its error, or nothing when another hub holds the lock or a
-// hub of a higher version has to run.
+// stdout: hubReady, serveHub's error, or nothing when another hub holds the lock
+// or a hub of a higher version has to run.
 func runHub(args []string, stdout io.Writer) error {
 	// A client may be gone before its hub reports to it.
 	signal.Ignore(syscall.SIGPIPE)
@@ -365,8 +365,9 @@ func (h *hub) giveWay(w http.ResponseWriter, r *http.Request, clientVersion stri
 	h.beginDrain("a client has version " + clientVersion)
 }
 
-// refuseOlder returns the refusal of a client whose version is too low, and has
-// it posted in the thread the request names, if any.
+// refuseOlder returns the refusal of a client whose version is too low. It has the
+// refusal posted in the thread that the request names, if that thread is to get
+// one.
 func (h *hub) refuseOlder(w http.ResponseWriter, r *http.Request, clientVersion string) *wireError {
 	refusal := &wireError{codeProtocolMismatch, h.olderClients.refusal(version, clientVersion)}
 	body, failure := readBody(w, r)
@@ -428,7 +429,7 @@ func (h *hub) end(request *hubRequest) {
 	h.enter()
 	go func() {
 		defer h.leave()
-		_, _ = h.post(h.drained, request) // It logs its failure.
+		_, _ = h.post(h.drained, request) // Nobody waits for the outcome.
 	}()
 }
 
@@ -589,8 +590,8 @@ func (r *hubRequest) content() messageContent {
 	return content
 }
 
-// sendOnce checks the channel and sends the message. It returns errSendAgain
-// when ctx ends before the message has gone out.
+// sendOnce checks the channel and sends the message. When ctx has ended by the
+// time of the check's result, it sends nothing and returns errSendAgain.
 func (h *hub) sendOnce(ctx context.Context, request *hubRequest) (*slackMessage, error) {
 	pair, err := h.checkedPair(ctx, request.Workspace)
 	if err == nil {

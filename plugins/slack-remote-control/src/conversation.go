@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// What a session's thread shows beside its turns.
+// Texts that a session's thread shows.
 const (
 	endedText       = "Session ended."
 	contactLostText = "Contact with this session lost."
@@ -26,7 +26,7 @@ const (
 		"TheVoskamps/claude-plugins-marketplace."
 )
 
-// What the person at the terminal reads beside failures.
+// Texts for the person at the terminal.
 const (
 	slackLostLine = "Contact with Slack lost."
 	slackBackLine = "Contact with Slack reestablished."
@@ -34,12 +34,13 @@ const (
 	stoppedEnding = "Slack is stopped for this session; " + askForDialog
 )
 
-// errPaused means that the session is paused and posts nothing. startPause sees to
-// what the person is told of a pause, so this error is never given to note.
+// errPaused means that a call met a pause, which can be over by now. startPause
+// sees to what the person is told of a pause, so this error is never given to
+// note.
 var errPaused = errors.New("slack is stopped for this session until its channel is approved; " + askForDialog)
 
-// The kinds of failure. The person reads a failure once for as long as its kind
-// keeps the same cause.
+// The kinds of failure. The person does not read a failure again for as long as
+// its kind keeps the same cause.
 const (
 	configFailure = "config"
 	postFailure   = "post"
@@ -49,19 +50,19 @@ const (
 	stateFailure  = "state"
 )
 
-// conversation holds a session's conversation in its Slack thread. Only the
-// server's jobs may use it.
+// conversation holds a session's conversation in its Slack thread. While the
+// server's jobs run, only they may use what changes in it.
 type conversation struct {
 	server *sessionServer
 	ctx    context.Context // done once the server exits
 
 	repo     *repository // found by the first call that can
-	settings *config     // as the last call read it
-	lines    []string    // for the person, at the next hook call
+	settings *config     // nil until a route is found
+	lines    []string    // for the person, at the end of a hook call
 	causes   map[string]string
 	pause    *pause // nil while the session is not paused
 	saidNo   bool   // the person was told that Slack stays stopped
-	saidWhy  bool   // the person was told of a dialog that could not be shown
+	saidWhy  bool   // the person was told why Slack is stopped
 
 	currentSession
 }
@@ -69,41 +70,37 @@ type conversation struct {
 // currentSession is what belongs to one session ID.
 type currentSession struct {
 	id    string
-	cwd   string // of the last call
-	title string // the last one that was not empty
-	route *route // stays on one channel for the session's life
+	cwd   string // of the last hook call
+	title string // the last one given
+	route *route // stays on one channel once it is set
 
-	recalled    bool         // the session's file was looked for
+	recalled    bool         // recall has nothing left to do
 	state       sessionState // ThreadTS is empty until the session has a thread
 	greeting    string       // what a resumed session has still to post
-	relayUnsaid bool         // the relay level was set before there was a thread to say so in
+	relayUnsaid bool         // openThread has still to say the relay level
 
 	turnOpen bool
-	stream   *threadStream // nil while nothing is subscribed or tries to be
+	stream   *threadStream // set by listen, cleared by stopListening
 	held     []personReply
 
-	// Each is the ts of a reply, or of a post of the session's own before which no
-	// reply counts: the root message, or the one that ends a pause.
-	seen    string // the newest that arrived; a new subscription starts after it
-	settled string // the newest that was delivered, taken as a verdict or dropped
+	// Each is the ts of a message, and empty until the session has a thread.
+	seen    string // listen subscribes to the replies after it
+	settled string // settle only ever raises it
 
-	unposted []permissionRequest // waiting for the thread
+	unposted []permissionRequest // waiting for openThread
 	pending  []pendingPermission
 }
 
-// threadStream is a subscription to the session's thread that is tried again
-// when it ends.
+// threadStream is a run of follow for the session's thread.
 type threadStream struct {
 	stop     context.CancelFunc
 	approved channelRecord
 }
 
-// pause is the time in which the session posts nothing. It starts when the route's
-// channel turns out not to be approved. Once the channel is approved again, it
-// lasts until the thread, if there is one, was told.
+// pause is a time in which the session posts nothing.
 type pause struct {
 	of   route // as it was when the pause started
-	over bool  // the channel is approved again, and only the thread was not told yet
+	over bool  // endPause could not tell the thread, and has to be tried again
 }
 
 type personReply struct {
@@ -119,8 +116,8 @@ type permissionRequest struct {
 	Preview     string `json:"input_preview"`
 }
 
-// pendingPermission is a request that nobody has answered, with its message in
-// the thread.
+// pendingPermission is a request that a verdict from the thread can still answer,
+// with its message there.
 type pendingPermission struct {
 	id   string
 	tool string
@@ -216,11 +213,11 @@ func (c *conversation) sayRelay() error {
 	return err
 }
 
-// errNoSession means that no hook call has named the session yet.
+// errNoSession means that the session's ID is missing.
 var errNoSession = errors.New("the call names no session")
 
-// begin makes the session of a hook call the current one. It ends the one before
-// it, whose place the new one takes in the same server.
+// begin makes the session that a hook call names the current one, and ends any
+// other that was.
 func (c *conversation) begin(call hookCall) {
 	c.cwd = call.CWD
 	if call.SessionID == "" {
@@ -238,7 +235,8 @@ func (c *conversation) begin(call hookCall) {
 	c.currentSession = currentSession{id: call.SessionID, cwd: call.CWD}
 }
 
-// end ends the session as a clean exit does.
+// end ends the current session, when another takes its place or the server got a
+// signal.
 func (c *conversation) end(ctx context.Context) error {
 	if c.state.ThreadTS == "" || c.greeting != "" {
 		c.stopListening()
@@ -253,8 +251,8 @@ func (c *conversation) end(ctx context.Context) error {
 	return errors.Join(err, c.save())
 }
 
-// prepare reads the config again and brings the session's thread and its
-// subscription up to date. With an error, nothing can be posted.
+// prepare reads the config again. Without an error, the session then has a thread
+// to post in and is not paused.
 func (c *conversation) prepare() error {
 	if err := c.note(configFailure, c.readRoute()); err != nil {
 		return err
@@ -318,8 +316,8 @@ func (c *conversation) readRoute() error {
 	return nil
 }
 
-// recall reads the session's file, once per session. With a thread in the
-// route's channel the session resumes there.
+// recall reads the session's file, unless it has already done so. With a thread in
+// the route's channel the session resumes there.
 func (c *conversation) recall() error {
 	if c.recalled {
 		return nil
@@ -345,8 +343,8 @@ func (c *conversation) recall() error {
 	return nil
 }
 
-// openThread makes sure that the session has a thread, that the thread knows the
-// session is there, and that the session listens to it.
+// openThread starts a thread when the session has none, and then greets, listens
+// and posts what waited for the thread.
 func (c *conversation) openThread() error {
 	if c.state.ThreadTS == "" {
 		name := c.threadName()
@@ -356,7 +354,7 @@ func (c *conversation) openThread() error {
 		}
 		c.state.ThreadTS, c.state.Name, c.state.LastReplyTS = posted.TS, name, posted.TS
 		c.seen, c.settled = posted.TS, posted.TS
-		_ = c.save() // The person is told of a failure.
+		_ = c.save() // note or startPause has seen to a failure.
 	}
 	if err := c.greet(); err != nil {
 		return err
@@ -379,7 +377,7 @@ func (c *conversation) openThread() error {
 	return nil
 }
 
-// greet says in the thread of a resumed session that the session is back.
+// greet posts the greeting, if there is one still to post.
 func (c *conversation) greet() error {
 	if c.greeting == "" {
 		return nil
@@ -388,7 +386,7 @@ func (c *conversation) greet() error {
 		return err
 	}
 	c.greeting, c.state.Ended = "", ""
-	_ = c.save() // The person is told of a failure.
+	_ = c.save() // note or startPause has seen to a failure.
 	return nil
 }
 
@@ -419,7 +417,7 @@ func (c *conversation) rename() {
 	}
 	if c.update(c.state.ThreadTS, c.rootText(name), nil) == nil {
 		c.state.Name = name
-		_ = c.save() // The person is told of a failure.
+		_ = c.save() // note or startPause has seen to a failure.
 	}
 }
 
@@ -504,8 +502,8 @@ func (c *conversation) takeLines() []string {
 	return lines
 }
 
-// startPause stops everything between the session and Slack, and asks the person
-// to approve the channel. why says what is wrong with it.
+// startPause starts a pause, unless there is one, and tries to get the channel
+// approved. why says what is wrong with the channel.
 func (c *conversation) startPause(why string) {
 	if c.pause != nil {
 		return
@@ -513,12 +511,12 @@ func (c *conversation) startPause(why string) {
 	paused := &pause{of: *c.route}
 	c.pause = paused
 	if c.stream != nil {
-		// The hub has ended the stream if its approval is the wrong one. If not,
-		// the hub must not take its end for the end of the session.
+		// The hub must not take the end of the stream for the end of the session.
+		// The request names the stream's approval, since the route may have none.
 		of := *c.route
 		of.record = c.stream.approved
 		c.stopListening()
-		_, _ = c.send(c.ctx, about(of, opEnd, c.state.ThreadTS, "")) // Without a hub there is nothing to drop.
+		_, _ = c.send(c.ctx, about(of, opEnd, c.state.ThreadTS, "")) // A failure does not hold up the pause.
 	}
 	c.held, c.unposted = nil, nil
 	c.settle(c.seen)
@@ -568,9 +566,8 @@ func (c *conversation) approved(of route) {
 	}
 }
 
-// endPause ends the pause and tells the thread. What people wrote before that
-// message is never delivered. A session without a thread gets one at its next
-// call instead.
+// endPause ends the pause once it has told the thread, if there is one, and then
+// listens for the replies after that message.
 func (c *conversation) endPause() {
 	paused := c.pause
 	c.pause = nil
@@ -583,7 +580,7 @@ func (c *conversation) endPause() {
 		posted, err = c.say(approvedText, nil)
 	}
 	if err != nil {
-		if c.pause == nil { // The next call tries again.
+		if c.pause == nil { // A later call can then try again.
 			paused.over = true
 			c.pause = paused
 		}
@@ -594,8 +591,8 @@ func (c *conversation) endPause() {
 	c.listen()
 }
 
-// listen subscribes to the thread with the route's approval, unless that is what
-// the session does already.
+// listen has follow subscribe to the thread with the route's approval, unless
+// c.stream was made with that approval.
 func (c *conversation) listen() {
 	if c.stream != nil && c.stream.approved == c.route.record {
 		return
@@ -620,9 +617,9 @@ func (c *conversation) stopListening() {
 	}
 }
 
-// follow keeps the session subscribed until ctx ends, the channel changes or the
-// hub refuses the session's version. It runs beside the jobs, and hands them
-// what it gets.
+// follow subscribes to the thread, again each time that ends, until ctx ends, the
+// channel changes or the hub refuses the session for good. It runs beside the
+// jobs, and hands them what it gets.
 func (c *conversation) follow(ctx context.Context, hub *hubClient, request hubRequest, stream *threadStream) {
 	add := func(job func()) {
 		c.server.jobs.add(func() {
@@ -692,8 +689,8 @@ func newestTS(a, b string) string {
 // verdictPattern matches a reply that answers a permission request.
 var verdictPattern = regexp.MustCompile(`(?i)^\s*(y|yes|n|no)\s+([a-km-z]{5})\s*$`)
 
-// receiveReply takes a person's reply: as a verdict, as input at once, or as
-// input once the turn has ended.
+// receiveReply takes a person's reply as a verdict, holds it while a turn is open,
+// or delivers it.
 func (c *conversation) receiveReply(reply personReply) {
 	c.seen = newestTS(c.seen, reply.TS)
 	if verdict := verdictPattern.FindStringSubmatch(reply.Text); verdict != nil {
@@ -704,7 +701,7 @@ func (c *conversation) receiveReply(reply personReply) {
 	}
 	if c.turnOpen {
 		c.held = append(c.held, reply)
-		_, _ = c.say(heldText, nil) // The person is told of a failure.
+		_, _ = c.say(heldText, nil) // note or startPause has seen to a failure.
 		return
 	}
 	c.deliver(reply)
@@ -719,8 +716,9 @@ func (c *conversation) deliverHeld() {
 	}
 }
 
-// deliver hands a reply to Claude Code, which then starts a turn. When none
-// starts, the thread is told.
+// deliver hands a reply to Claude Code, which is to start a turn for it. When no
+// turn starts within deliveryWait, a session that is still the current one tries
+// to tell the thread.
 func (c *conversation) deliver(reply personReply) {
 	before := c.server.syncs.Load()
 	c.server.notify(channelMethod, map[string]any{
@@ -735,16 +733,16 @@ func (c *conversation) deliver(reply personReply) {
 		}
 		c.server.jobs.add(func() {
 			if c.id == session {
-				_, _ = c.say(undeliveredText, nil) // The person is told of a failure.
+				_, _ = c.say(undeliveredText, nil) // note or startPause has seen to a failure.
 			}
 		})
 	})
 }
 
-// settle records that a reply was delivered, taken as a verdict or dropped, or
-// that no reply before a post of the session's own counts. The session's file
-// never names a ts that is newer than a held reply, which a resumed session has
-// still to get.
+// settle records that the replies up to ts, but for the held ones, need no
+// delivery. It leaves the session's file alone while the first held reply is no
+// newer than what it would record there, since a resumed session has still to get
+// that reply.
 func (c *conversation) settle(ts string) {
 	c.settled = newestTS(c.settled, ts)
 	last := c.settled
@@ -753,7 +751,7 @@ func (c *conversation) settle(ts string) {
 	}
 	if last != c.state.LastReplyTS {
 		c.state.LastReplyTS = last
-		_ = c.save() // The person is told of a failure.
+		_ = c.save() // note or startPause has seen to a failure.
 	}
 }
 
@@ -823,5 +821,5 @@ func (c *conversation) decide(id string, allow bool, user string) bool {
 
 // rewritePrompt puts one line in place of a permission request.
 func (c *conversation) rewritePrompt(request pendingPermission, line string) {
-	_ = c.update(request.ts, line, []block{section(line)}) // The person is told of a failure.
+	_ = c.update(request.ts, line, []block{section(line)}) // note or startPause has seen to a failure.
 }
