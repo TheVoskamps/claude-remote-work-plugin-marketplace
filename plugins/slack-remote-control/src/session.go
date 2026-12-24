@@ -118,7 +118,8 @@ type sessionServer struct {
 
 // runSession is the `session` command. It serves until stdin ends, or until
 // SIGINT or SIGTERM, with which Claude Code ends a session. After a signal it also
-// ends the conversation, which the end of stdin alone does not.
+// ends the conversation, which the end of stdin alone does not, and returns nil: a
+// failure then shows only on stderr.
 func runSession(args []string, stdin io.Reader, stdout io.Writer) error {
 	if _, err := parseArgs(newFlagSet(sessionSubcommand), args, 0); err != nil {
 		return err
