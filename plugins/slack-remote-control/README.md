@@ -168,10 +168,10 @@ approval. The second route above is not approved yet.
 ### Idle timeout
 
 Every post and every wait for replies goes through a hub, a background
-process that the first command to need one starts. `idle-timeout` is
-how long the hub stays up with no request open, as a Go duration such
-as `90s`, `5m` or `1h`. Unset, it is `5m`. With `0` the hub exits as
-soon as its last request closes.
+process that the first command or session to need one starts.
+`idle-timeout` is how long the hub stays up with no request open, as a
+Go duration such as `90s`, `5m` or `1h`. Unset, it is `5m`. With `0`
+the hub exits as soon as its last request closes.
 
 A wait for replies is an open request for as long as it lasts, so the
 hub stays up while a command waits, and for as long as a session runs
@@ -181,8 +181,9 @@ The end of a session's wait keeps the hub up a little longer, with any
 `idle-timeout`, `0` included, unless the session waits again sooner:
 
 - for up to 10 seconds after the session's connection to the hub
-  closed, which is how long the hub gives a session to come back before
-  it reports the contact as lost;
+  closed, which is how long the hub gives a session to come back, and
+  then until it has posted in the thread that the contact is lost, or
+  failed to, which takes longer when Slack limits the rate;
 - for up to 2 minutes after the hub itself ended the wait, in which it
   keeps the button clicks made in the thread for the session's next
   wait.
@@ -506,8 +507,8 @@ Either failure says to ask Claude to open the approval dialog.
 ## Receiving replies
 
 The hub delivers the replies people make in a thread. It connects to a
-workspace over Slack's Socket Mode when a command first waits for
-replies there, and stays connected until it exits.
+workspace over Slack's Socket Mode when a command or a session first
+waits for replies there, and stays connected until it exits.
 
 ### Which replies are pushed
 
