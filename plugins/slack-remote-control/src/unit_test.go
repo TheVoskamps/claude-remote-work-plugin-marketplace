@@ -185,6 +185,11 @@ func TestToMrkdwn(t *testing.T) {
 		"a ` | b\n---|---\nc ` | **d**\n\n` **e**":       "a ` | b\n---|---\nc ` | *d*\n\n` *e*",
 		"| `a \\| b` | [c](https://x) |\n|:-:|-|\n**d**": "| `a \\| b` | <https://x|c> |\n|:-:|-|\n*d*",
 
+		// A line of a code block that is indented too far to end it.
+		"1. Change it:\n\n   ```python\n   def f():\n       \"\"\"\n       ```\n       a < b && **c**\n       ```\n       \"\"\"\n   ```\n\nThen **done**.": "1. Change it:\n\n   ```python\n   def f():\n       \"\"\"\n       ```\n       a < b && **c**\n       ```\n       \"\"\"\n   ```\n\nThen *done*.",
+		"- x\n\n      ```\n          ```\n      <a>\n      ```\n- **b**":                                                                                    "• x\n\n      ```\n          ```\n      <a>\n      ```\n• *b*",
+		"  ```\n     ```\n<a>\n  ```\n**b**": "  ```\n     ```\n<a>\n  ```\n*b*",
+
 		// Bold texts and links over lines and in each other.
 		"**a\n  b `c\nd` e**":                     "*a*\n  *b `c\nd` e*",
 		"> **a\n> b**":                            "&gt; *a*\n&gt; *b*",

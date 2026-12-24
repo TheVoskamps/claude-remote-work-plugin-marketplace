@@ -535,13 +535,16 @@ func (c *conversation) startPause(why string) {
 	c.pause = paused
 	c.unposted = nil
 	c.skip(c.seen, c.state.ThreadTS != "")
+	ending, toSend := paused.of, c.state.ThreadTS != "" && paused.of.isApproved()
 	if c.stream != nil {
-		// The hub must not take the end of the stream for the end of the session.
 		// The request names the stream's approval, since the route may have none.
-		of := *c.route
-		of.record = c.stream.approved
+		ending.record, toSend = c.stream.approved, true
 		c.stopListening()
-		_, _ = c.send(c.ctx, about(of, opEnd, c.state.ThreadTS, "")) // A failure does not hold up the pause.
+	}
+	if toSend {
+		// The hub must not take the end of a stream for the end of the session, nor keep
+		// clicks for the stream after the pause.
+		_, _ = c.send(c.ctx, about(ending, opEnd, c.state.ThreadTS, "")) // A failure does not hold up the pause.
 	}
 
 	if err := c.readRoute(); err != nil {
@@ -569,11 +572,19 @@ func (c *conversation) startPause(why string) {
 	}()
 }
 
+// dialogFailed tells the person why Slack is stopped, once, when asking for an
+// approval failed.
 func (c *conversation) dialogFailed(of *pause, why string, err error) {
-	if c.pause == of && !c.saidWhy {
-		c.saidWhy = true
-		c.tell(fmt.Sprintf("%s; %s (%s)", why, stoppedEnding, err))
+	if c.pause != of || c.saidWhy {
+		return
 	}
+	c.saidWhy = true
+	line := why + "; " + stoppedEnding
+	var refusal *versionRefusal
+	if !errors.As(err, &refusal) || refusal.isOutdated() { // prepare tells any other refusal.
+		line += fmt.Sprintf(" (%s)", err)
+	}
+	c.tell(line)
 }
 
 // approved acts on the approval of a route in this session.
@@ -603,7 +614,8 @@ func (c *conversation) endPause() {
 		posted, err = c.say(approvedText, nil)
 	}
 	if err != nil {
-		if c.pause == nil { // A later call can then try again.
+		// With a stream, another endPause within the failed post has ended the pause.
+		if c.pause == nil && c.stream == nil { // A later call can then try again.
 			paused.over = true
 			c.pause = paused
 			c.state.Paused = true // greet may have cleared it.
@@ -783,7 +795,7 @@ func (c *conversation) deliver(reply personReply) {
 // settle records that the replies up to ts, but for the held ones, need no
 // delivery. The session's file keeps a time before the oldest held reply, since a
 // resumed session has still to get that reply. It then also gets again the replies
-// that are newer than that one and were delivered before it.
+// that are newer than that one and were delivered or taken as a verdict before it.
 func (c *conversation) settle(ts string) {
 	c.settled = newestTS(c.settled, ts)
 	last := c.settled
@@ -791,9 +803,6 @@ func (c *conversation) settle(ts string) {
 		if compareTS(reply.TS, last) <= 0 {
 			last = beforeTS(reply.TS)
 		}
-	}
-	if last != c.settled && compareTS(c.state.LastReplyTS, last) <= 0 {
-		return // The file has such a time.
 	}
 	if last != c.state.LastReplyTS {
 		c.state.LastReplyTS = last

@@ -280,6 +280,31 @@ func TestClickArrivesBeforeItsStreamEnds(t *testing.T) {
 	}
 }
 
+func TestEveryClickArrivesBeforeARestart(t *testing.T) {
+	t.Parallel()
+	w := listening(t, slackTimeoutEnv, "2s")
+	stream := w.follow("T1", "C1", "").open()
+	held, release := w.holdCheck()
+	defer close(release)
+	var envelopes []string
+	for range 4 {
+		envelopes = append(envelopes, w.click())
+	}
+	<-held
+	// One check for each click would take longer than all may take together.
+	w.slack.setAnswer(func(call slackCall) slackAnswer {
+		if call.method == "conversations.info" {
+			time.Sleep(700 * time.Millisecond)
+		}
+		return slackAnswer{}
+	})
+	w.request(nil, "POST", "/", version, `{"op":"restart"}`)
+	for _, envelope := range envelopes {
+		stream.getsClick(envelope)
+	}
+	stream.ends()
+}
+
 func TestClickReachesTheNextSubscriber(t *testing.T) {
 	t.Parallel()
 	w := listening(t)

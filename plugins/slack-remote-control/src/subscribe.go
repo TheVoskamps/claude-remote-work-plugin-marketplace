@@ -170,9 +170,12 @@ func (h *hub) register(sub *subscription) {
 type departure int
 
 const (
-	forGood      departure = iota // a new subscribe would get none of the clicks
-	disconnected                  // the client left, and may be lost
-	endedByHub                    // the client is there, and subscribes again
+	// forGood drops the clicks. The channel changed, or the workspace's tokens are
+	// missing or refused. The clicks are gone also where Slack accepts the same token
+	// again within returnWait and a new subscribe succeeds.
+	forGood      departure = iota
+	disconnected           // the client left, and may be lost
+	endedByHub             // the client is there, and subscribes again
 )
 
 // unregister removes a subscription. Unless that is for good, it has no `final` or
@@ -437,7 +440,7 @@ func (h *hub) feed(ctx context.Context, s *stream) error {
 			continue
 		}
 		if open.toReconnect() {
-			h.sendClicks(ctx, s)
+			h.sendClicks(s, func() bool { return h.mayDeliver(ctx, s) })
 			return nil
 		}
 		s.lost = true
@@ -610,15 +613,16 @@ func (h *hub) sendItems(ctx context.Context, s *stream, history []streamItem) {
 
 // sendClicks sends the held interactions to a stream that is about to end, and
 // leaves the replies, which the history brings to the next one. It answers a client
-// that has no answer yet before it sends the first. Those it cannot send stay held.
-func (h *hub) sendClicks(ctx context.Context, s *stream) {
+// that has no answer yet before it sends the first. It stops when mayDeliver, which
+// it calls before each, returns false. Those it cannot send stay held.
+func (h *hub) sendClicks(s *stream, mayDeliver func() bool) {
 	for !s.broken {
 		item, exists := s.sub.first()
 		if !exists {
 			return
 		}
 		if item.interaction != nil {
-			if !h.mayDeliver(ctx, s) {
+			if !mayDeliver() {
 				return
 			}
 			if !s.answered {
@@ -640,8 +644,8 @@ func (h *hub) sendClicks(ctx context.Context, s *stream) {
 }
 
 // sendLastClicks sends the held interactions once the hub drains, since the next
-// hub does not have them. It spends at most slackTimeout on the checks, as on a last
-// Slack call.
+// hub does not have them. One check of the channel serves them all, since none
+// arrives after it. That check takes at most slackTimeout, as a last Slack call does.
 func (h *hub) sendLastClicks(client context.Context, s *stream) {
 	h.mu.Lock()
 	next := h.openings[s.sub.workspace]
@@ -651,7 +655,7 @@ func (h *hub) sendLastClicks(client context.Context, s *stream) {
 	}
 	ctx, cancel := context.WithTimeout(client, slackTimeout)
 	defer cancel()
-	h.sendClicks(ctx, s)
+	h.sendClicks(s, sync.OnceValue(func() bool { return h.mayDeliver(ctx, s) }))
 }
 
 // wants reports whether an item belongs in the stream: every interaction, and

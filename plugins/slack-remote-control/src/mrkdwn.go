@@ -56,6 +56,7 @@ type converter struct {
 	converted  []string
 	containers []container     // the quotes and list items that are open, outermost first
 	fence      string          // the characters that opened the fenced code block; empty outside one
+	fenceMax   int             // the most columns by which the line that ends the block can be indented
 	paragraph  []paragraphLine // empty outside one
 	table      bool            // the paragraph is a table, whose cells are texts of their own
 }
@@ -193,7 +194,10 @@ func (c *converter) add(line string) {
 		if fence := fencePattern.FindStringSubmatch(rest); fence != nil && (fence[1][0] == '~' || !strings.Contains(fence[2], "`")) &&
 			(indent <= maxIndent || !continues && inItem(c.containers[:entered])) {
 			leave(false)
-			c.fence = fence[1]
+			c.fence, c.fenceMax = fence[1], maxIndent
+			if indent > maxIndent {
+				c.fenceMax += indent
+			}
 			c.converted = append(c.converted, prefix+line[start.at:])
 			return
 		}
@@ -273,9 +277,9 @@ func (c *converter) add(line string) {
 }
 
 // endsFence reports whether the rest of a line ends the fenced code block: at
-// least as many of the characters that opened it, alone.
+// least as many of the characters that opened it, alone and not indented too far.
 func (c *converter) endsFence(at cursor) bool {
-	if at.indent() > maxIndent && !inItem(c.containers) {
+	if at.indent() > c.fenceMax {
 		return false
 	}
 	fence := fencePattern.FindStringSubmatch(strings.TrimLeft(at.rest(), " \t"))

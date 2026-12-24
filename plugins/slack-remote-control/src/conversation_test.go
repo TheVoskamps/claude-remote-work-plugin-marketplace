@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -842,6 +843,71 @@ func TestReplyHeldAfterANewerOne(t *testing.T) {
 	says(t, w.stateOf("s1"), `last-reply-ts: "900.000000"`)
 }
 
+func TestVerdictOlderThanAHeldReply(t *testing.T) {
+	t.Parallel()
+	w := conversing(t)
+	c := w.remote("C1")
+	silent(t, c.sync("s1", ""))
+	thread := w.roots(1)[0].posted
+	c.requestPermission("abcde", "Bash", "", "")
+	c.requestPermission("fghij", "Bash", "", "")
+	eventually(t, "the prompts are posted", func() bool { return len(w.inThread(thread)) == 2 })
+	w.followed(1)
+	w.slack.say("T1", "C1", reply("C1", thread, "900.000000", "held"))
+	eventually(t, "the reply is held", func() bool { return len(w.inThread(thread)) == 3 })
+	w.slack.say("T1", "C1", reply("C1", thread, "950.000000", "yes abcde"))
+	c.verdict("abcde", "allow")
+	w.slack.say("T1", "C1", reply("C1", thread, "800.000000", "no fghij"))
+	c.verdict("fghij", "deny")
+	says(t, w.stateOf("s1"), `last-reply-ts: "899.999999"`)
+	c.signal(syscall.SIGKILL)
+	c.exits(-1)
+
+	again := w.remote("C1")
+	silent(t, again.post("s1", "", "[]"))
+	again.gets("held", "yes abcde")
+	again.none(channelMethod)
+}
+
+func TestSettleInEveryOrder(t *testing.T) {
+	const start = "1.000000"
+	// step tries all that can happen next: a reply arrives and is taken or held, or
+	// the first held reply is taken.
+	var step func(c conversation, coming, taken []string, order string)
+	step = func(c conversation, coming, taken []string, order string) {
+		last := c.state.LastReplyTS
+		for _, held := range c.held {
+			if compareTS(held.TS, last) <= 0 {
+				t.Errorf("after%s the time %s leaves out the held %s", order, last, held.TS)
+			}
+		}
+		for _, ts := range taken {
+			if compareTS(ts, last) > 0 && !slices.ContainsFunc(c.held, func(held personReply) bool { return compareTS(held.TS, ts) < 0 }) {
+				t.Errorf("after%s the time %s brings %s again", order, last, ts)
+			}
+		}
+		for i, ts := range coming {
+			rest := slices.Delete(slices.Clone(coming), i, i+1)
+			took := c
+			took.settle(ts)
+			step(took, rest, append(slices.Clone(taken), ts), order+" taking "+ts)
+			holds := c
+			holds.held = append(slices.Clone(c.held), personReply{TS: ts})
+			holds.settle(holds.settled)
+			step(holds, rest, taken, order+" holding "+ts)
+		}
+		if len(c.held) > 0 {
+			ts := c.held[0].TS
+			c.held = c.held[1:]
+			c.settle(ts)
+			step(c, coming, append(slices.Clone(taken), ts), order+" delivering "+ts)
+		}
+	}
+	// Without a session ID nothing is written.
+	step(conversation{currentSession: currentSession{settled: start, state: sessionState{LastReplyTS: start}}},
+		[]string{"800.000000", "900.000000", "950.000000", "970.000000"}, nil, "")
+}
+
 func TestAnotherSessionInOneServer(t *testing.T) {
 	t.Parallel()
 	w := conversing(t)
@@ -1147,6 +1213,71 @@ func TestPauseWithoutADialog(t *testing.T) {
 	c.gets("hello")
 }
 
+func TestChannelChangesAsThePauseEnds(t *testing.T) {
+	t.Parallel()
+	w, c, thread, answer := pausedSession(t)
+	follows := len(w.slack.made("conversations.replies"))
+	var changed atomic.Bool
+	w.slack.setAnswer(func(call slackCall) slackAnswer {
+		// The first check after the approval is saved is the one for the post that tells of it.
+		if call.method == "conversations.info" && strings.Contains(w.readConfig(), "rw-old") && changed.CompareAndSwap(false, true) {
+			w.config(strings.ReplaceAll(w.readConfig(), "rw-old", "rw-new"))
+			w.slack.become("C1", stubChannel{name: "rw-new", isPrivate: true})
+		}
+		return slackAnswer{}
+	})
+	answer(accept)
+	w.holds(thread, before(approvedText)...)
+	w.followed(follows + 1)
+	w.clicks("U1", "C1", thread, allowAction, "abcde")
+	c.verdict("abcde", "allow")
+	eventually(t, "the prompt is rewritten", func() bool { return len(w.slack.made("chat.update")) == 1 })
+	if got := w.stateOf("s1"); !changed.Load() || strings.Contains(got, "paused") {
+		t.Errorf("the channel changed again: %t; session.yml is %s", changed.Load(), got)
+	}
+	silent(t, c.post("s1", "After.", "[]"))
+	w.holds(thread, before(approvedText, "After.")...)
+}
+
+func TestPauseWithoutAStreamDropsClicks(t *testing.T) {
+	t.Parallel()
+	w := conversing(t, finalWaitEnv, "1m")
+	c := w.remote("C1")
+	silent(t, c.sync("s1", ""))
+	thread := w.roots(1)[0].posted
+	w.followed(1)
+	c.signal(syscall.SIGKILL)
+	c.exits(-1)
+	time.Sleep(200 * time.Millisecond) // The hub has still to notice that.
+	envelope := w.clicks("U1", "C1", thread, allowAction, "abcde")
+	eventually(t, "the click is acknowledged", func() bool { return w.slack.acknowledged(envelope) })
+
+	w.slack.become("C1", renamed)
+	again := w.remote("C1")
+	silent(t, again.sync("s1", ""))
+	_, answer := again.asked()
+	held, release := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	w.slack.setAnswer(func(call slackCall) slackAnswer {
+		if call.method == "conversations.replies" && first.CompareAndSwap(false, true) {
+			close(held)
+			<-release
+		}
+		return slackAnswer{}
+	})
+	w.approvals()
+	answer(accept)
+	<-held
+	// The stream starts once the request is there for a kept click to answer.
+	again.requestPermission("abcde", "Bash", "", "")
+	eventually(t, "the prompt is posted", func() bool { return len(w.inThread(thread)) == 3 })
+	silent(t, again.sync("s1", "")) // The hub has then answered the post before it.
+	close(release)
+	w.followed(2)
+	again.none(permissionMethod)
+	w.holds(thread, contactBackText, approvedText, `Permission requested: Bash. Reply "yes abcde" or "no abcde".`)
+}
+
 func TestExitDuringAPause(t *testing.T) {
 	t.Parallel()
 	w, c, thread, _ := pausedSession(t)
@@ -1208,6 +1339,27 @@ func TestNewerHubRefusesAPausedSession(t *testing.T) {
 	says(t, c.sync("s1", ""), "slack-remote-control: "+refusal)
 	silent(t, c.post("s1", "x", "[]"))
 	w.roots(0)
+}
+
+func TestRefusalIsToldOnceInAPause(t *testing.T) {
+	t.Parallel()
+	w := conversing(t)
+	w.config("routes:\n  repo:h/o/C1: {workspace: T1, channel: C1}\n")
+	w.set(versionEnv, "1.5.0")
+	w.startHub()
+	w.set(versionEnv, "1.2.0")
+	c := w.remote("C1")
+	var lines string
+	eventually(t, "the person is told of the pause", func() bool {
+		lines += c.sync("s1", "")
+		return strings.Contains(lines, stoppedEnding)
+	})
+	lines += c.sync("s1", "")
+	says(t, lines, "is not approved; "+stoppedEnding)
+	if got := strings.Count(lines, "This session runs slack-remote-control 1.2.0, and the hub runs 1.5.0."); got != 1 {
+		t.Errorf("the person reads the refusal %d times in %q", got, lines)
+	}
+	silent(t, c.sync("s1", ""))
 }
 
 func TestRefusalIsToldWhateverElseFails(t *testing.T) {
