@@ -26,39 +26,59 @@ var (
 
 	// In a list a fence can be indented by any width.
 	fencePattern = regexp.MustCompile("^[ \t]*(`{3,}|~{3,})(.*)$")
-	// A list item can start with another list, so a line can have several markers.
-	markersPattern = regexp.MustCompile(`^(?:[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)*`)
+	// Lists and quotes can hold each other, so a line can have several markers.
+	markersPattern = regexp.MustCompile(`^(?:[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+|[ \t]*>[ \t]?)*`)
+	quotePattern   = regexp.MustCompile(`^[ \t]*>[ \t]?`)
 	headingPattern = regexp.MustCompile(`^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$`)
 	bulletPattern  = regexp.MustCompile(`^([ \t]*)[-*]([ \t]+)`)
 	linkPattern    = regexp.MustCompile(`^\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(((?:[^\s()]|\([^\s()]*\))+)(?:\s+"[^"]*")?\)`)
 )
 
 // toMrkdwn converts GitHub-flavoured Markdown to Slack's mrkdwn, line by line. It
-// converts nothing of a fenced code block but the list markers before its start.
+// converts nothing of a fenced code block but the list markers before its start and
+// the quote markers of its lines.
 func toMrkdwn(markdown string) string {
 	lines := strings.Split(markdown, "\n")
 	fence := ""
+	quotes := 0 // how many quotes the fenced code block is in
 	for i, line := range lines {
 		line = strings.TrimSuffix(line, "\r")
-		markers := ""
-		if fence == "" {
-			markers = markersPattern.FindString(line)
-		}
-		match := fencePattern.FindStringSubmatch(line[len(markers):])
-		switch {
-		case fence != "":
-			// A fence ends with at least as many of the same characters alone.
-			if match != nil && strings.HasPrefix(match[1], fence) && strings.TrimSpace(match[2]) == "" {
-				fence = ""
+		if fence != "" {
+			if markers, quoted := quoteMarkers(line, quotes); quoted {
+				// A fence ends with at least as many of the same characters alone.
+				match := fencePattern.FindStringSubmatch(line[len(markers):])
+				if match != nil && strings.HasPrefix(match[1], fence) && strings.TrimSpace(match[2]) == "" {
+					fence = ""
+				}
+				lines[i] = escapeMrkdwn(markers) + lines[i][len(markers):]
+				continue
 			}
-		case match != nil && (match[1][0] == '~' || !strings.Contains(match[2], "`")):
-			fence = match[1]
+			fence = "" // The end of a quote ends the code block in it.
+		}
+		markers := markersPattern.FindString(line)
+		match := fencePattern.FindStringSubmatch(line[len(markers):])
+		if match != nil && (match[1][0] == '~' || !strings.Contains(match[2], "`")) {
+			fence, quotes = match[1], strings.Count(markers, ">")
 			lines[i] = lineToMrkdwn(markers) + lines[i][len(markers):]
-		default:
+		} else {
 			lines[i] = lineToMrkdwn(line)
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// quoteMarkers returns the first markers of quotes that line starts with, as many
+// as count, or false when it starts with fewer.
+func quoteMarkers(line string, count int) (string, bool) {
+	length := 0
+	for range count {
+		marker := quotePattern.FindString(line[length:])
+		if marker == "" {
+			return "", false
+		}
+		length += len(marker)
+	}
+	return line[:length], true
 }
 
 func lineToMrkdwn(line string) string {
@@ -81,7 +101,7 @@ func inlineToMrkdwn(text string, bold bool) string {
 			text = text[len(code):]
 			continue
 		}
-		if link := linkPattern.FindStringSubmatch(text); link != nil {
+		if link := linkParts(text); link != nil {
 			label := escapeMrkdwn(withoutBoldMarks(link[1]))
 			converted.WriteString("<" + escapeMrkdwn(link[2]) + "|" + label + ">")
 			text = text[len(link[0]):]
@@ -110,6 +130,25 @@ func inlineToMrkdwn(text string, bold bool) string {
 	return converted.String()
 }
 
+// linkParts returns the link that text starts with, its label and its URL, or nil
+// when there is none. A code span that starts in a label and ends after it leaves
+// no link.
+func linkParts(text string) []string {
+	link := linkPattern.FindStringSubmatch(text)
+	if link == nil {
+		return nil
+	}
+	end := 1 + len(link[1])
+	at := 1
+	for at < end {
+		at += stepLength(text[at:])
+	}
+	if at > end {
+		return nil
+	}
+	return link
+}
+
 // withoutBoldMarks returns text without each ** outside its code spans.
 func withoutBoldMarks(text string) string {
 	var plain strings.Builder
@@ -118,15 +157,20 @@ func withoutBoldMarks(text string) string {
 			text = rest
 			continue
 		}
-		length := len(codeSpan(text))
-		if length == 0 {
-			// Backticks that start no code span stay together.
-			length = max(1, len(text)-len(strings.TrimLeft(text, "`")))
-		}
+		length := stepLength(text)
 		plain.WriteString(text[:length])
 		text = text[length:]
 	}
 	return plain.String()
+}
+
+// stepLength returns the length of what a search for code spans passes over at the
+// start of text: a code span, all backticks there that start none, or one byte.
+func stepLength(text string) int {
+	if code := codeSpan(text); code != "" {
+		return len(code)
+	}
+	return max(1, len(text)-len(strings.TrimLeft(text, "`")))
 }
 
 // boldText returns the bold text between the ** that text starts with and the **
