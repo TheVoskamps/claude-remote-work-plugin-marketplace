@@ -185,13 +185,14 @@ func TestToMrkdwn(t *testing.T) {
 		"a ` | b\n---|---\nc ` | **d**\n\n` **e**":       "a ` | b\n---|---\nc ` | *d*\n\n` *e*",
 		"| `a \\| b` | [c](https://x) |\n|:-:|-|\n**d**": "| `a \\| b` | <https://x|c> |\n|:-:|-|\n*d*",
 
-		// A line of a code block that is indented too far to end it.
+		// A line of a code block that looks like its end, but is indented too far or
+		// has more than spaces and tabs behind the fence.
 		"1. Change it:\n\n   ```python\n   def f():\n       \"\"\"\n       ```\n       a < b && **c**\n       ```\n       \"\"\"\n   ```\n\nThen **done**.": "1. Change it:\n\n   ```python\n   def f():\n       \"\"\"\n       ```\n       a < b && **c**\n       ```\n       \"\"\"\n   ```\n\nThen *done*.",
 		"- x\n\n     ```\n          ```\n      <a>\n     ```\n- **b**":                                                                                      "• x\n\n     ```\n          ```\n      <a>\n     ```\n• *b*",
 		"  ```\n     ```\n<a>\n  ```\n**b**": "  ```\n     ```\n<a>\n  ```\n*b*",
 		"```\n```\u00a0\n<a>\n```\n**b**":    "```\n```\u00a0\n<a>\n```\n*b*",
 
-		// Lines with a fence that opens no code block.
+		// Fences for which what is around them decides whether they open a code block.
 		"1. Open a block with:\n\n       ```\n\n   Then **do** it & see [docs](https://x.y) <now>.\n\n   - a bullet": "1. Open a block with:\n\n       ```\n\n   Then *do* it &amp; see <https://x.y|docs> &lt;now&gt;.\n\n   • a bullet",
 		"-     ~~~\n- **a**":                           "•     ~~~\n• *a*",
 		"-\n\n    ~~~\n**a**":                          "•\n\n    ~~~\n*a*",

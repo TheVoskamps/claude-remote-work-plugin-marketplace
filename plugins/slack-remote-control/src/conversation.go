@@ -384,7 +384,7 @@ func (c *conversation) openThread() error {
 		c.seen, c.settled = posted.TS, posted.TS
 		_ = c.save() // note has seen to a failure.
 	}
-	if c.state.Paused { // The session died in a pause, which greet ends.
+	if c.state.Paused { // The session ended or died in a pause, which greet ends.
 		if err := c.dropClicks(); err != nil {
 			return err
 		}
