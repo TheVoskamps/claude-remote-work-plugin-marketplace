@@ -32,11 +32,27 @@ var (
 	errStreamEnded = errors.New("the hub ended the stream")
 )
 
+// versionRefusal is the hub's refusal of a client for its version.
+type versionRefusal struct {
+	*wireError
+	hub string // the hub's version, or empty when the hub did not say
+}
+
+func (r *versionRefusal) Unwrap() error { return r.wireError }
+
+// isOutdated reports whether the hub has a lower version than this client. It
+// then makes way for a hub of this client's version.
+func (r *versionRefusal) isOutdated() bool { return r.hub != "" && compareVersions(r.hub, version) < 0 }
+
 // hubClient sends requests to the hub on the state directory's socket.
 type hubClient struct {
 	dir     string
 	starter string // tells a hub this client started that it did
 	http    *http.Client
+
+	// refused is set once a hub that does not make way refused this client for its
+	// version. The client then sends nothing more.
+	refused atomic.Pointer[versionRefusal]
 }
 
 func newHubClient(dir string) *hubClient {
@@ -56,12 +72,18 @@ func newHubClient(dir string) *hubClient {
 	}
 }
 
-// post sends a message through the hub, starting one when there is none.
-func (c *hubClient) post(to route, text string) (slackMessage, error) {
-	var posted slackMessage
-	request := hubRequest{Op: opPost, Workspace: to.workspace, Channel: to.channel, Approved: &to.record, Text: text}
-	err := c.persist(request, decodeInto(&posted), isSendAgain)
-	return posted, err
+// about returns a request about the thread threadTS in a route's channel, or
+// about the channel when threadTS is empty.
+func about(to route, op, threadTS, text string) hubRequest {
+	return hubRequest{Op: op, Workspace: to.workspace, Channel: to.channel, Approved: &to.record, ThreadTS: threadTS, Text: text}
+}
+
+// message carries out a request to post, rewrite or end, starting a hub when
+// there is none.
+func (c *hubClient) message(ctx context.Context, request hubRequest) (slackMessage, error) {
+	var sent slackMessage
+	err := c.persist(ctx, request, decodeInto(&sent), isSendAgain)
+	return sent, err
 }
 
 // channel returns what a route's channel is now, starting a hub when there is
@@ -69,7 +91,7 @@ func (c *hubClient) post(to route, text string) (slackMessage, error) {
 func (c *hubClient) channel(of route) (channelRecord, error) {
 	var current channelRecord
 	request := hubRequest{Op: opChannel, Workspace: of.workspace, Channel: of.channel}
-	err := c.persist(request, decodeInto(&current), func(err error) bool {
+	err := c.persist(context.Background(), request, decodeInto(&current), func(err error) bool {
 		return isSendAgain(err) || errors.Is(err, errNoAnswer)
 	})
 	return current, err
@@ -80,7 +102,7 @@ func (c *hubClient) channel(of route) (channelRecord, error) {
 // the stream says that the channel changed.
 func (c *hubClient) firstReply(to route, threadTS string) (string, error) {
 	var text string
-	request := hubRequest{Op: opSubscribe, Workspace: to.workspace, Channel: to.channel, Approved: &to.record, ThreadTS: threadTS}
+	request := about(to, opSubscribe, threadTS, "")
 	read := func(body io.Reader) error {
 		var reply struct {
 			Text string `json:"text"`
@@ -91,10 +113,29 @@ func (c *hubClient) firstReply(to route, threadTS string) (string, error) {
 		text = reply.Text
 		return nil
 	}
-	err := c.persist(request, read, func(err error) bool {
+	err := c.persist(context.Background(), request, read, func(err error) bool {
 		return isSendAgain(err) || errors.Is(err, errNoAnswer) || errors.Is(err, errStreamEnded)
 	})
 	return text, err
+}
+
+// follow carries out a subscribe request, starting a hub when there is none. It
+// calls opened once the hub streams, and then handle with every event but the one
+// that the channel changed, which it returns as its error. It does not subscribe
+// again after the stream has ended.
+func (c *hubClient) follow(ctx context.Context, request hubRequest, opened func(), handle func(hubEvent)) error {
+	read := func(body io.Reader) error {
+		opened()
+		lines := bufio.NewReader(body)
+		for {
+			event, err := readEvent(lines)
+			if err != nil {
+				return err
+			}
+			handle(event)
+		}
+	}
+	return c.persist(ctx, request, read, isSendAgain)
 }
 
 func isSendAgain(err error) bool {
@@ -102,16 +143,25 @@ func isSendAgain(err error) bool {
 	return errors.As(err, &failure) && failure.Code == codeSendAgain
 }
 
-// persist sends a request until a hub has carried it out, starting a hub when
-// there is none. It sends a request that a hub took again only after an error
-// for which again returns true.
-func (c *hubClient) persist(request hubRequest, read func(io.Reader) error, again func(error) bool) error {
+// persist sends a request, starting a hub when there is none. It sends the request
+// again when no hub took it, when a hub of a lower version refused it, and after
+// an error for which again returns true. It gives up on any other error, when ctx
+// ends and when no hub takes the request in time.
+func (c *hubClient) persist(ctx context.Context, request hubRequest, read func(io.Reader) error, again func(error) bool) error {
 	deadline := time.Now().Add(hubWait)
 	for {
-		err := c.send(request, deadline, read)
+		err := c.send(ctx, request, deadline, read)
+		var refusal *versionRefusal
 		switch {
 		case err == nil:
 			return nil
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case errors.As(err, &refusal) && refusal.isOutdated():
+			if pauseForHub(deadline) != nil {
+				return err
+			}
+			continue
 		case errors.Is(err, errNoHub):
 			started, err := c.startHub(deadline)
 			if err != nil {
@@ -139,17 +189,22 @@ func (c *hubClient) persist(request hubRequest, read func(io.Reader) error, agai
 func (c *hubClient) restart() error {
 	deadline := time.Now().Add(hubWait)
 	for {
-		err := c.send(hubRequest{Op: opRestart}, deadline, decodeInto(&struct{}{}))
+		err := c.send(context.Background(), hubRequest{Op: opRestart}, deadline, decodeInto(&struct{}{}))
+		var refusal *versionRefusal
+		outdated := errors.As(err, &refusal) && refusal.isOutdated()
 		switch {
 		case errors.Is(err, errNoHub):
 			return nil
 		case isSendAgain(err):
 			return nil // The hub is already draining.
-		case !errors.Is(err, errNotTaken):
+		case !outdated && !errors.Is(err, errNotTaken):
 			return err
 		}
-		if err := pauseForHub(deadline); err != nil {
-			return err
+		if late := pauseForHub(deadline); late != nil {
+			if outdated {
+				return err
+			}
+			return late
 		}
 	}
 }
@@ -166,17 +221,21 @@ func errHubWait() error {
 	return fmt.Errorf("no hub took the request within %s", hubWait)
 }
 
-// send makes one request and calls read with the body of a 200 answer. A hub must
-// take the request before deadline; its answer may take any time. The error is
-// errNoHub or errNotTaken when the hub did not get the request, wraps
-// errNoAnswer when a hub took it and went away, is a *wireError when the hub
-// answered with a failure, and is otherwise read's own.
-func (c *hubClient) send(request hubRequest, deadline time.Time, read func(io.Reader) error) error {
+// send makes one request and calls read with the body of a successful answer. A
+// hub must take the request before deadline; its answer may take any time, until
+// ctx ends. After errNoHub and errNotTaken no hub has taken the request, and
+// another try can succeed. The error wraps errNoAnswer when a hub took the request
+// and no whole answer came, and a *wireError when the hub refused the request or
+// has refused this client before. An error of read is returned as it is.
+func (c *hubClient) send(ctx context.Context, request hubRequest, deadline time.Time, read func(io.Reader) error) error {
+	if refused := c.refused.Load(); refused != nil {
+		return refused
+	}
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	tooLate := time.AfterFunc(time.Until(deadline), cancel)
 	defer tooLate.Stop()
@@ -199,12 +258,12 @@ func (c *hubClient) send(request hubRequest, deadline time.Time, read func(io.Re
 	response, err := c.http.Do(httpRequest)
 	if err == nil {
 		defer func() { _ = response.Body.Close() }()
-		if response.StatusCode == http.StatusOK {
+		if response.StatusCode == http.StatusOK || response.StatusCode == http.StatusAccepted {
 			return read(response.Body)
 		}
 		var body []byte
 		if body, err = io.ReadAll(response.Body); err == nil {
-			return readFailure(response, body)
+			return c.readFailure(response, body)
 		}
 	}
 	var dial *net.OpError
@@ -244,62 +303,76 @@ func decodeInto(result any) func(io.Reader) error {
 // one reply this way.
 func readReply(stream io.Reader, result any) error {
 	lines := bufio.NewReader(stream)
-	var event, data string
 	for {
-		line, err := lines.ReadString('\n')
+		event, err := readEvent(lines)
 		if err != nil {
-			return errStreamEnded
+			return err
 		}
-		if value, found := strings.CutPrefix(line, "event: "); found {
-			event = strings.TrimSuffix(value, "\n")
-		} else if value, found := strings.CutPrefix(line, "data: "); found {
-			data = value
-		}
-		if line != "\n" {
+		if event.name != eventMessage {
 			continue
 		}
-		var changed wireError
-		switch event {
-		case eventMessage:
-			err = json.Unmarshal([]byte(data), result)
-		case eventChannelChanged:
-			if err = json.Unmarshal([]byte(data), &changed); err == nil {
-				return &changed
-			}
-		default:
-			event, data = "", ""
-			continue
-		}
-		if err != nil {
+		if err := json.Unmarshal(event.data, result); err != nil {
 			return fmt.Errorf("reading an event from the hub: %w", err)
 		}
 		return nil
 	}
 }
 
-func readFailure(response *http.Response, body []byte) error {
+// hubEvent is one event of a stream.
+type hubEvent struct {
+	name string
+	data []byte // JSON
+}
+
+// readEvent returns a stream's next event. Its error is a *wireError when that
+// event says that the channel changed, and errStreamEnded when the stream ends
+// before the event is complete.
+func readEvent(lines *bufio.Reader) (hubEvent, error) {
+	var event hubEvent
+	for {
+		line, err := lines.ReadString('\n')
+		if err != nil {
+			return event, errStreamEnded
+		}
+		if value, found := strings.CutPrefix(line, "event: "); found {
+			event.name = strings.TrimSuffix(value, "\n")
+		} else if value, found := strings.CutPrefix(line, "data: "); found {
+			event.data = []byte(value)
+		}
+		if line != "\n" {
+			continue
+		}
+		if event.name != eventChannelChanged {
+			return event, nil
+		}
+		var changed wireError
+		if err := json.Unmarshal(event.data, &changed); err != nil {
+			return event, fmt.Errorf("reading an event from the hub: %w", err)
+		}
+		return event, &changed
+	}
+}
+
+// readFailure returns the failure that the hub answered with. It sets c.refused on
+// a refusal for the client's version by a hub that does not make way.
+func (c *hubClient) readFailure(response *http.Response, body []byte) error {
 	var failed errorBody
 	if err := json.Unmarshal(body, &failed); err != nil || failed.Error == nil {
 		return fmt.Errorf("the hub answered with status %s and no error it names", response.Status)
 	}
-	if failed.Error.Code == codeProtocolMismatch {
-		hubVersion := strings.TrimPrefix(response.Header.Get("Upgrade"), programName+"/")
-		failed.Error.Message = mismatchMessage(hubVersion)
+	if failed.Error.Code != codeProtocolMismatch {
+		return failed.Error
 	}
-	return failed.Error
-}
-
-func mismatchMessage(hubVersion string) string {
-	message := fmt.Sprintf("this command has version %s and the running hub version %s", version, hubVersion)
-	if compareVersions(hubVersion, version) > 0 {
-		message += "; update the slack-remote-control plugin in this session"
+	refusal := &versionRefusal{failed.Error, strings.TrimPrefix(response.Header.Get("Upgrade"), programName+"/")}
+	if !refusal.isOutdated() {
+		c.refused.Store(refusal)
 	}
-	return message
+	return refusal
 }
 
 // startHub starts this program as a hub that outlives it. It reports whether
 // the hub is ready; false without an error means that another hub holds the
-// lock.
+// lock or that one of a higher version has to run.
 func (c *hubClient) startHub(deadline time.Time) (ready bool, err error) {
 	executable, err := os.Executable()
 	if err != nil {

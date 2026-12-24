@@ -21,6 +21,7 @@ routes:
   repo:github.com/TheVoskamps/Market:
     workspace: T1  # thevoskamps
     channel: C1
+    relay: decisions
     channel-approved-id: C1
     channel-name: 2026
     channel-visibility: private external-shared
@@ -37,10 +38,10 @@ routes:
 	}
 	for repo, want := range map[repository]route{
 		{"GitHub.com", "thevoskamps", "MARKET"}: {
-			"repo:github.com/TheVoskamps/Market", "T1", "C1", "C1",
+			"repo:github.com/TheVoskamps/Market", "T1", "C1", "decisions", "C1",
 			channelRecord{"2026", "private external-shared", "2026-12-18T09:30:00Z"},
 		},
-		{"github.com", "TheVoskamps", "other"}: {"org:github.com/thevoskamps", "T1", "C2", "", channelRecord{}},
+		{"github.com", "TheVoskamps", "other"}: {"org:github.com/thevoskamps", "T1", "C2", "", "", channelRecord{}},
 	} {
 		if got, err := parsed.routeFor(repo); err != nil || got != want || got.isApproved() != (want.approvedID != "") {
 			t.Errorf("route for %v is %v, %v; want %v", repo, got, err, want)
@@ -54,7 +55,8 @@ routes:
 func TestConfigDefaults(t *testing.T) {
 	for _, text := range []string{"", "# nothing yet\n", "routes:\n"} {
 		parsed, err := parseConfig([]byte(text))
-		if err != nil || parsed.idleTimeout != 5*time.Minute || len(parsed.routes) != 0 {
+		if err != nil || parsed.idleTimeout != 5*time.Minute || len(parsed.routes) != 0 ||
+			parsed.relay != relayTurns || parsed.olderClients != (olderClients{minors: 2}) || parsed.threadPrefix != "" {
 			t.Errorf("%q parses to %+v, %v", text, parsed, err)
 		}
 	}
@@ -64,12 +66,240 @@ func TestConfigDefaults(t *testing.T) {
 	if pingInterval != 30*time.Second || pingTimeout != 10*time.Second {
 		t.Error("the pings have other times than specified")
 	}
+	if finalWait != 10*time.Second || deliveryWait != 10*time.Second {
+		t.Error("a wait before a message has another length than specified")
+	}
+}
+
+func TestHoldsDecision(t *testing.T) {
+	const own = "decision-patterns:\n  - '^Choose:'\n  - 'now\\?$'\n"
+	for _, test := range []struct {
+		config, text string
+		want         bool
+	}{
+		{"", "Before.\nDecision 3\nAfter.", true},
+		{"", "## Decision 12\r\n", true},
+		{"", "Decision 3: x", false},
+		{"", "The Decision 3", false},
+		{"", "Decision\n3", false},
+		{own, "Decision 3", false},
+		{own, "a\nChoose: b", true},
+		{own, "Ship it now?\nor not", true},
+		{own, "Choose\n:", false},
+		{"decision-patterns: []", "Decision 3", false},
+	} {
+		parsed, err := parseConfig([]byte(test.config))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := parsed.holdsDecision(test.text); got != test.want {
+			t.Errorf("with %q the text %q holds a decision: %t", test.config, test.text, got)
+		}
+	}
+}
+
+func TestOlderClients(t *testing.T) {
+	for _, test := range []struct {
+		value, hub, client string
+		serves             bool
+		oldest             string
+	}{
+		{"2", "1.5.3", "1.3.0", true, "1.3.0"},
+		{"2", "1.5.3", "1.2.9", false, "1.3.0"},
+		{"2", "1.5.3", "0.5.3", false, "1.3.0"},
+		{"2", "1.1.0", "1.0.0", true, "1.0.0"},
+		{"0", "1.5.3", "1.5.0", true, "1.5.0"},
+		{"0", "1.5.3", "1.4.9", false, "1.5.0"},
+		{"99999999999999999999", "1.5.3", "1.0.0", true, "1.0.0"},
+		{sameMajor, "2.50.0", "2.0.1", true, "2.0.0"},
+		{sameMajor, "2.50.0", "1.50.0", false, "2.0.0"},
+	} {
+		parsed, err := parseConfig([]byte("older-clients: " + test.value))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := parsed.olderClients.serves(test.hub, test.client); got != test.serves {
+			t.Errorf("with %s a hub %s serves %s: %t", test.value, test.hub, test.client, got)
+		}
+		if got := parsed.olderClients.oldest(test.hub); got != test.oldest {
+			t.Errorf("with %s a hub %s serves from %s", test.value, test.hub, got)
+		}
+	}
+}
+
+func TestToMrkdwn(t *testing.T) {
+	for markdown, want := range map[string]string{
+		"# Top\n### **Bold** head ##":                    "*Top*\n*Bold head*",
+		"a **bold** and **two words**":                   "a *bold* and *two words*",
+		"**has `code**` in**":                            "*has `code**` in*",
+		"[a & b](https://x.y/?a=1&b=2) <c>":              "<https://x.y/?a=1&amp;b=2|a &amp; b> &lt;c&gt;",
+		"[`f`](https://x/a_(b)) [no] (x)":                "<https://x/a_(b)|`f`> [no] (x)",
+		"- one\n* two\n  - three\n-no":                   "• one\n• two\n  • three\n-no",
+		"`a < b && **c**` && d":                          "`a < b && **c**` &amp;&amp; d",
+		"``x ` <y>`` <z>":                                "``x ` <y>`` &lt;z&gt;",
+		"an ` open <tick":                                "an ` open &lt;tick",
+		"```go\n# <a> **b**\n- c\n```\n# d":              "```go\n# <a> **b**\n- c\n```\n*d*",
+		"~~~\n```\n<a>\n~~~\n<b>":                        "~~~\n```\n<a>\n~~~\n&lt;b&gt;",
+		"- x\n\n      ```\n      <a>\n      ```":         "• x\n\n      ```\n      &lt;a&gt;\n      ```",
+		"[**b** `**c**` ` **d**](https://x)":             "<https://x|b `**c**` ` d>",
+		"- ```go\n  <a> **b**\n  ```\n- **c**":           "• ```go\n  <a> **b**\n  ```\n• *c*",
+		"1. - ~~~\n- <a>\n- ~~~\n~~~\n<b>":               "1. • ~~~\n• &lt;a&gt;\n• ~~~\n~~~\n<b>",
+		"- ```a` <b>":                                    "• ```a` &lt;b&gt;",
+		"> ```go\n> <a> **b**\n>\n> > c\n> ```\n> **d**": "&gt; ```go\n&gt; <a> **b**\n&gt;\n&gt; > c\n&gt; ```\n&gt; *d*",
+		"- > > ~~~\n  > > - <a>\n  > **b**":              "• &gt; &gt; ~~~\n  &gt; &gt; - <a>\n  &gt; *b*",
+		"> - ```\n>   <a>\n**b**":                        "&gt; • ```\n&gt;   <a>\n*b*",
+		"[a `b](https://x) <c>` & **d**":                 "[a `b](https://x) <c>` &amp; *d*",
+		"[a `b](https://x`y) <c>":                        "[a `b](https://x`y) &lt;c&gt;",
+		"[a ` b](https://x) `` <c>":                      "<https://x|a ` b> `` &lt;c&gt;",
+		"2 * 3 * 4 ** 5":                                 "2 * 3 * 4 ** 5",
+		"":                                               "",
+
+		// A code span over several lines, and what ends its paragraph.
+		"Run `echo a\n**b** <c> [d](https://e)` now **f**": "Run `echo a\n**b** <c> [d](https://e)` now *f*",
+		"`a\r\n**b**` **c**\r\nd":                          "`a\r\n**b**` *c*\nd",
+		"> `a\n> **b**` <c>":                               "&gt; `a\n&gt; **b**` &lt;c&gt;",
+		"> `a\n**b**`":                                     "&gt; `a\n**b**`",
+		"- `a\n  **b**`\n- `c\n\n**d**`":                   "• `a\n  **b**`\n• `c\n\n*d*`",
+		"- `a\n      - **b**`":                             "• `a\n      - **b**`",
+		"`a\n# b`\n**c**":                                  "`a\n*b`*\n*c*",
+		"`a\n- **b**`":                                     "`a\n• *b*`",
+		"`a\n2. **b**`":                                    "`a\n2. **b**`",
+		"`a\n1. **b**`":                                    "`a\n1. *b*`",
+		"`a\n---\n**b**`":                                  "*`a*\n*b*`",
+		"`a\n***\n**b**`":                                  "`a\n***\n*b*`",
+		"`a\n```\n**b**`\n```\n**c**":                      "`a\n```\n**b**`\n```\n*c*",
+		"`a\n> **b**`":                                     "`a\n&gt; *b*`",
+		"\\` **a** \\`":                                    "\\` *a* \\`",
+
+		// Blocks in containers.
+		"> - one\n> * two\n> ## Head\n> > # **In**":      "&gt; • one\n&gt; • two\n&gt; *Head*\n&gt; &gt; *In*",
+		"- > # a\n- # b\n- - c\n1. - d\n2) * e":          "• &gt; *a*\n• *b*\n• • c\n1. • d\n2) • e",
+		"- a\n  - b\n\n    # c\n\n    - d":               "• a\n  • b\n\n    *c*\n\n    • d",
+		"-\t# a\n\t# b":                                  "•\t*a*\n\t*b*",
+		"-\n* ":                                          "•\n• ",
+		"> ~~~\n> <a>\n\n> <b>":                          "&gt; ~~~\n&gt; <a>\n\n&gt; &lt;b&gt;",
+		"```\r\n<a>\r\n```\r\n<b>\r":                     "```\r\n<a>\r\n```\r\n&lt;b&gt;",
+		"    ```\n**a**":                                 "    ```\n*a*",
+		"Two **a**\nlines `b`\n===\nc <d>\n---":          "*Two a*\n*lines `b`*\n*c &lt;d&gt;*",
+		"* * *\n- - -\n---":                              "* * *\n- - -\n---",
+		"a ` | b\n---|---\nc ` | **d**\n\n` **e**":       "a ` | b\n---|---\nc ` | *d*\n\n` *e*",
+		"| `a \\| b` | [c](https://x) |\n|:-:|-|\n**d**": "| `a \\| b` | <https://x|c> |\n|:-:|-|\n*d*",
+
+		// A line of a code block that looks like its end, but is indented too far or
+		// has more than spaces and tabs behind the fence.
+		"1. Change it:\n\n   ```python\n   def f():\n       \"\"\"\n       ```\n       a < b && **c**\n       ```\n       \"\"\"\n   ```\n\nThen **done**.": "1. Change it:\n\n   ```python\n   def f():\n       \"\"\"\n       ```\n       a < b && **c**\n       ```\n       \"\"\"\n   ```\n\nThen *done*.",
+		"- x\n\n     ```\n          ```\n      <a>\n     ```\n- **b**":                                                                                      "• x\n\n     ```\n          ```\n      <a>\n     ```\n• *b*",
+		"  ```\n     ```\n<a>\n  ```\n**b**": "  ```\n     ```\n<a>\n  ```\n*b*",
+		"```\n```\u00a0\n<a>\n```\n**b**":    "```\n```\u00a0\n<a>\n```\n*b*",
+
+		// Fences for which what is around them decides whether they open a code block.
+		"1. Open a block with:\n\n       ```\n\n   Then **do** it & see [docs](https://x.y) <now>.\n\n   - a bullet": "1. Open a block with:\n\n       ```\n\n   Then *do* it &amp; see <https://x.y|docs> &lt;now&gt;.\n\n   • a bullet",
+		"-     ~~~\n- **a**":                           "•     ~~~\n• *a*",
+		"-\n\n    ~~~\n**a**":                          "•\n\n    ~~~\n*a*",
+		"a | b\n---|---\n    ~~~\n**c**":               "a | b\n---|---\n    ~~~\n*c*",
+		"#\n    ~~~\n**a**":                            "#\n    ~~~\n*a*",
+		"<pre>\n~~~\n\n- <a>\n</pre>\n- **b**":         "&lt;pre&gt;\n~~~\n\n- &lt;a&gt;\n&lt;/pre&gt;\n• *b*",
+		"> <!-- a\n> ~~~\n> -->\n> - **b**":            "&gt; &lt;!-- a\n&gt; ~~~\n&gt; --&gt;\n&gt; • *b*",
+		"<details>\n~~~\n\n~~~\n<a>\n~~~\n**b**":       "&lt;details&gt;\n~~~\n\n~~~\n<a>\n~~~\n*b*",
+		"<x y='z'>\n~~~\n\n**a**\n<x>\n~~~\n<b>\n~~~":  "&lt;x y='z'&gt;\n~~~\n\n*a*\n&lt;x&gt;\n~~~\n<b>\n~~~",
+		"- <div>\n~~~\n<a>\n~~~\n<!-- b -->\n~~~\n<c>": "• &lt;div&gt;\n~~~\n<a>\n~~~\n&lt;!-- b --&gt;\n~~~\n<c>",
+		"a | b\n---|---\n2. ~~~\n   <c>":               "a | b\n---|---\n2. ~~~\n   <c>",
+		"a\n01. ~~~\n    <c>":                          "a\n01. ~~~\n    <c>",
+
+		// Bold texts and links over lines and in each other.
+		"**a\n  b `c\nd` e**":                     "*a*\n  *b `c\nd` e*",
+		"> **a\n> b**":                            "&gt; *a*\n&gt; *b*",
+		"***a*** **b *c*** ***d** e*":             "_*a*_ *b _c_* _*d* e_",
+		"**[a](https://x)** [**b** c](https://y)": "*<https://x|a>* <https://y|b c>",
+		"**a [b** c](https://x)":                  "**a <https://x|b** c>",
+		"\\**a** \\[b](https://x)":                "\\*_a_* \\[b](https://x)",
+		"> [a\n> b](https://x 'c\n> d') **e**":    "&gt; <https://x|a b> *e*",
+		"[a](<https://x/b c> \"d\") [e](https://x/(f(g))) [h](https://x (i))": "<https://x/b%20c|a> <https://x/(f(g))|e> <https://x|h>",
+		"[a [b](https://x) c](https://y)":                                     "[a <https://x|b> c](https://y)",
+		"[![a](https://x)](https://y) ![b](https://z)":                        "<https://y|a> !<https://z|b>",
+		"[a `<b>`](https://x) [`c & d`](https://y)":                           "a `<b>` (<https://x>) <https://y|`c & d`>",
+		"[](https://x) [a]()":                                                 "<https://x> [a]()",
+	} {
+		if got := toMrkdwn(markdown); got != want {
+			t.Errorf("%q becomes %q; want %q", markdown, got, want)
+		}
+	}
+}
+
+func TestSplitMessage(t *testing.T) {
+	line := strings.Repeat("é", 1000)
+	if got := splitMessage(strings.Join([]string{line, line, line, line, "end"}, "\n")); len(got) != 2 ||
+		got[0] != strings.Join([]string{line, line, line}, "\n") || got[1] != line+"\nend" {
+		t.Errorf("the lines give %d messages", len(got))
+	}
+	long := strings.Repeat("x", 3500) + strings.Repeat("y", 3500) + "z"
+	if got := splitMessage("a\n" + long + "\nb"); !reflect.DeepEqual(got, []string{"a", long[:3500], long[3500:7000], "z\nb"}) {
+		t.Errorf("a long line gives %d messages", len(got))
+	}
+	if got := splitMessage(long[:3500]); len(got) != 1 {
+		t.Errorf("3500 characters give %d messages", len(got))
+	}
+}
+
+func TestPreviewCannotLeaveItsBlock(t *testing.T) {
+	blocks := promptBlocks(permissionRequest{ID: "abcde", Tool: "Bash", Preview: "```<!channel>" + strings.Repeat("é", 3000)}, "Bash")
+	text := blocks[1]["text"].(block)["text"].(string)
+	inner := strings.TrimSuffix(strings.TrimPrefix(text, "```\n"), "\n```")
+	if length := len([]rune(inner)); length != 2500 || strings.ContainsAny(inner, "`<>") {
+		t.Errorf("the preview has %d characters: %.40s", length, inner)
+	}
+}
+
+func TestSessionStateFile(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	want := sessionState{
+		SchemaVersion: 1, Workspace: "T1", Channel: "C1", ThreadTS: "1700000000.000100", Name: "a: \"b\"", LastReplyTS: "1700000000.000200",
+		Relay: relayDecisions, Paused: true, Ended: endedClean,
+	}
+	if err := saveSessionState("s-1", want); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadSessionState("s-1"); err != nil || got != want {
+		t.Errorf("the state is %v, %v", got, err)
+	}
+	path, _ := sessionPath("s-1")
+	before, _ := os.Stat(path)
+	dir, _ := os.Stat(filepath.Dir(path))
+	if before.Mode().Perm() != 0o600 || dir.Mode().Perm() != 0o700 {
+		t.Errorf("the modes are %s and %s", before.Mode(), dir.Mode())
+	}
+	if err := saveSessionState("s-1", want); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.Stat(path); os.SameFile(before, after) {
+		t.Error("the file was written in place, not replaced")
+	}
+	data, _ := os.ReadFile(path)
+	for _, malformed := range []string{
+		"", "[", strings.Replace(string(data), "schema-version: 1", "schema-version: 2", 1),
+		strings.Replace(string(data), "schema-version: 1", "schema-version: 1.5", 1),
+		strings.Replace(string(data), "schema-version: 1", "schema-version: 1.0", 1),
+		"schema-version: 1\nworkspace: T1\nchannel: C1\n",
+		strings.Replace(string(data), "thread-ts", "thread", 1), strings.Replace(string(data), relayDecisions, "some", 1),
+	} {
+		if err := os.WriteFile(path, []byte(malformed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadSessionState("s-1"); !startsAnew(err) {
+			t.Errorf("%q gives %v", malformed, err)
+		}
+	}
+	for _, id := range []string{"", "..", "a/b"} {
+		if err := saveSessionState(id, want); err == nil {
+			t.Errorf("the session ID %q is taken", id)
+		}
+	}
 }
 
 func TestBackoff(t *testing.T) {
 	var retry backoff
 	for i, want := range []time.Duration{1, 2, 4, 8, 16, 32, 60, 60, 60} {
-		if got := retry.next(&slackRefusal{"fatal_error"}); got != want*time.Second {
+		if got := retry.next(&slackRefusal{"auth.test", "fatal_error"}); got != want*time.Second {
 			t.Errorf("wait %d is %s; want %ds", i, got, want)
 		}
 	}
@@ -85,6 +315,16 @@ func TestCompareTS(t *testing.T) {
 			if got := compareTS(a, b); (got < 0) != (i < j) || (got > 0) != (i > j) {
 				t.Errorf("comparing %s with %s gives %d", a, b, got)
 			}
+		}
+	}
+}
+
+func TestBeforeTS(t *testing.T) {
+	for ts, want := range map[string]string{
+		"1700000000.000100": "1700000000.000099", "1700000000.000000": "1699999999.999999", "10.000001": "10.000000",
+	} {
+		if got := beforeTS(ts); got != want {
+			t.Errorf("before %s is %s; want %s", ts, got, want)
 		}
 	}
 }
@@ -105,7 +345,19 @@ func TestConfigErrorsNameTheKey(t *testing.T) {
 		entry + "    workspace: T1\n    channel: C1\n    channel-approved: soon":   "channel-approved",
 		"routes:\n  github.com/o/r:\n    workspace: T1\n    channel: C1":           "github.com/o/r",
 		"routes:\n  org:h/o/r:\n    workspace: T1\n    channel: C1":                "org:h/o/r",
-		"routes: []": "routes",
+		"routes: []":                             "routes",
+		"older-clients: -1":                      "older-clients",
+		"older-clients: 1.5":                     "older-clients",
+		"older-clients: all":                     "older-clients",
+		"older-clients:":                         "older-clients",
+		"older-clients: 99999999999999999999abc": "older-clients",
+		"relay: some":                            "relay",
+		"thread-prefix: []":                      "thread-prefix",
+		"decision-patterns: x":                   "decision-patterns",
+		"decision-patterns: ['a', '(b']":         "(b",
+		entry + "    workspace: T1\n    channel: C1\n    relay: some":            "relay",
+		entry + "    workspace: T1\n    channel: C1\n    thread-prefix: x":       "thread-prefix",
+		entry + "    workspace: T1\n    channel: C1\n    decision-patterns: [x]": "decision-patterns",
 	} {
 		if _, err := parseConfig([]byte(text)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q fails with %v; want it to name %s", text, err, want)

@@ -2,13 +2,17 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -16,10 +20,12 @@ import (
 // claude is a Claude Code session as its session server sees it.
 type claude struct {
 	t      *testing.T
+	server *os.Process
 	stdin  io.WriteCloser
 	lines  chan string
 	ended  chan error
 	called int
+	passed []map[string]any // the messages that await has passed over
 }
 
 // session starts a session server in dir, with projectDir as the value of
@@ -42,6 +48,7 @@ func (w *world) session(dir, projectDir string) *claude {
 	if err := command.Start(); err != nil {
 		w.t.Fatal(err)
 	}
+	c.server = command.Process
 	go func() {
 		output := bufio.NewReader(stdout)
 		for {
@@ -92,7 +99,11 @@ func (c *claude) call(arguments string) {
 // and the function that answers it with a JSON-RPC result or error.
 func (c *claude) question() (question string, answer func(string)) {
 	c.t.Helper()
-	message := c.next()
+	return c.dialog(c.next())
+}
+
+func (c *claude) dialog(message map[string]any) (question string, answer func(string)) {
+	c.t.Helper()
 	params, _ := message["params"].(map[string]any)
 	if schema, _ := json.Marshal(params["requestedSchema"]); message["method"] != "elicitation/create" || params["mode"] != "form" ||
 		string(schema) != `{"properties":{},"type":"object"}` || len(params) != 3 {
@@ -153,7 +164,9 @@ func TestSessionProtocol(t *testing.T) {
 	c := w.session(w.root, "")
 	for _, test := range []struct{ line, want string }{
 		{`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"elicitation":{}}}}`,
-			`{"id":0,"jsonrpc":"2.0","result":{"capabilities":{"tools":{}},"protocolVersion":"2025-11-25","serverInfo":{"name":"slack-remote-control","version":"0.0.0-dev"}}}`},
+			`{"id":0,"jsonrpc":"2.0","result":{"capabilities":{"experimental":{"claude/channel":{},"claude/channel/permission":{}},"tools":{}},"instructions":"Messages from Slack arrive as \u003cchannel source=\"plugin:slack-remote-control:slack\" ...\u003e. `},
+		{`{"jsonrpc":"2.0","id":1,"method":"initialize"}`,
+			`"protocolVersion":"2025-11-25","serverInfo":{"name":"slack-remote-control","version":"0.0.0-dev"}}}`},
 		{`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" + `{"jsonrpc":"2.0","method":"notifications/what","params":{}}` + "\n" +
 			`{"jsonrpc":"2.0","id":"p","method":"ping"}`, `{"id":"p","jsonrpc":"2.0","result":{}}`},
 		{`{"jsonrpc":"2.0","id":3,"method":"resources/list"}`, `{"error":{"code":-32601,"message":"method not found"},"id":3,"jsonrpc":"2.0"}`},
@@ -176,9 +189,13 @@ func TestSessionProtocol(t *testing.T) {
 		}
 	}
 	c.send(`{"jsonrpc":"2.0","id":7,"method":"tools/list"}`)
-	tools := c.next()["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 1 || tools[0].(map[string]any)["name"] != "approve_channel" {
-		t.Errorf("the tools are %v", tools)
+	var names []string
+	for _, tool := range c.next()["result"].(map[string]any)["tools"].([]any) {
+		names = append(names, tool.(map[string]any)["name"].(string))
+	}
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"approve_channel", "post", "set_relay", "sync"}) {
+		t.Errorf("the tools are %v", names)
 	}
 	c.stdin.Close()
 	select {
@@ -192,6 +209,57 @@ func TestSessionProtocol(t *testing.T) {
 	if entries, _ := os.ReadDir(w.state); len(entries) != 0 || len(w.slack.calls) != 0 {
 		t.Errorf("without a tool call the server left %v and called Slack %v", entries, w.slack.calls)
 	}
+}
+
+func TestSignalAfterStdinFails(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	// On a slow machine the signal can miss signalGrace, or overtake the failure.
+	eventually(t, "a server ends well and reports its stdin", func() bool {
+		ours, err := net.Dial("tcp", listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ours.Close()
+		accepted, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		theirs, err := accepted.(*net.TCPConn).File()
+		accepted.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		command := exec.Command(os.Args[0], sessionSubcommand)
+		command.Env, command.Dir = w.environ, w.root
+		command.Stdin, command.Stdout, command.Stderr = theirs, theirs, &stderr
+		err = command.Start()
+		theirs.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// An answer shows that the server handles signals.
+		if _, err := io.WriteString(ours, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"); err != nil {
+			t.Error(err)
+		}
+		if _, err := bufio.NewReader(ours).ReadString('\n'); err != nil {
+			t.Error(err)
+		}
+		// Without a linger, Close resets the connection, which fails the server's read.
+		if err := ours.(*net.TCPConn).SetLinger(0); err != nil {
+			t.Error(err)
+		}
+		ours.Close()
+		time.Sleep(signalGrace / 5)
+		_ = command.Process.Signal(syscall.SIGTERM)
+		return command.Wait() == nil && strings.HasPrefix(stderr.String(), "slack-remote-control: reading stdin: ")
+	})
 }
 
 func TestShippedServerDeclaration(t *testing.T) {
@@ -405,18 +473,7 @@ func TestTwoSessionsShareAHub(t *testing.T) {
 	w.config("routes:\n  repo:h/o/one: {workspace: T1, channel: C1}\n  org:h/p:\n    workspace: T2\n    channel: C2\n")
 	w.store("T1", goodPair("T1"))
 	w.store("T2", goodPair("T2"))
-	checkout := func(name, remote string) string {
-		dir := filepath.Join(w.root, name)
-		for _, args := range [][]string{{"init", "-q", dir}, {"-C", dir, "remote", "add", "origin", remote}} {
-			command := exec.Command("git", args...)
-			command.Env = w.environ
-			if output, err := command.CombinedOutput(); err != nil {
-				t.Fatalf("git %v: %s", args, output)
-			}
-		}
-		return dir
-	}
-	first, second := checkout("one", "git@h:o/one.git"), checkout("two", "https://h/p/two")
+	first, second := w.checkout("one", "git@h:o/one.git"), w.checkout("two", "https://h/p/two")
 	one, two := w.session(second, first), w.session(w.root, second)
 	one.call(`{}`)
 	question, yesOne := one.question()

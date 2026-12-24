@@ -1,0 +1,37 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:slack-remote-control:slack",
+            "tool": "sync",
+            "input": {
+              "session_id": "${session_id}",
+              "cwd": "${cwd}",
+              "session_title": "${session_title}"
+            }
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:slack-remote-control:slack",
+            "tool": "post",
+            "input": {
+              "session_id": "${session_id}",
+              "cwd": "${cwd}",
+              "text": "${last_assistant_message}",
+              "background_tasks": "${background_tasks}"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

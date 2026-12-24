@@ -1,17 +1,19 @@
 # slack-remote-control
 
 Routes a repository, or all of an organization's repositories, to a
-Slack channel, posts to that channel from a checkout, and receives the
-replies people make in a post's thread.
+Slack channel, and holds a Claude Code session's conversation in a
+thread of that channel: what Claude ends each turn with, the replies
+people make, and the tool-use permission prompts. A command can also
+post to the channel from a checkout and wait for a reply.
 
 ## Requirements
 
 - macOS on Apple silicon, or Linux on x86-64 or arm64. The plugin ships
   its binary prebuilt for these, so it needs no language runtime.
 - A Slack workspace where you may create and install an app.
-- Claude Code 2.1.287 or later, to approve a channel. The approval is a
-  dialog that an MCP server asks Claude Code to show, and an older
-  version cannot show it.
+- Claude Code 2.1.287 or later. The approval of a channel is a dialog
+  that an MCP server asks Claude Code to show, and an older version
+  cannot show it.
 
 ## Install
 
@@ -78,6 +80,18 @@ install it again:
    **Allow**. Slack grants new scopes only when the app is installed
    again.
 
+An app created before version 0.4.0 has interactivity off, so the Allow
+and Deny buttons under a permission prompt do nothing. For the buttons
+to work, the app's owner turns interactivity on in the app's settings:
+under **App Manifest**, add this to `settings` and save the manifest.
+
+```yaml
+interactivity:
+  is_enabled: true
+```
+
+Until then, a prompt is answered with a `yes <id>` or `no <id>` reply.
+
 ## Configuration
 
 `config.yml` lives in `$XDG_CONFIG_HOME/slack-remote-control/`, or
@@ -87,10 +101,16 @@ route, and nothing else writes the file.
 
 ```yaml
 idle-timeout: 5m
+older-clients: 2
+thread-prefix: laptop
+relay: turns
+decision-patterns:
+  - '^(## )?Decision [0-9]+$'
 routes:
   repo:github.com/thevoskamps/claude-remote-work-plugin-marketplace:
     workspace: T0XXXXXXX  # thevoskamps
     channel: C0XXXXXXX    # remote-work
+    relay: decisions
     channel-approved-id: C0XXXXXXX
     channel-name: remote-work
     channel-visibility: private
@@ -101,7 +121,12 @@ routes:
 ```
 
 A key the plugin does not know is an error that names the key, so a
-misspelled one never goes unnoticed.
+misspelled one never goes unnoticed. So is a value a key cannot take.
+Either makes the whole file unusable, for every route, until it is
+corrected.
+
+`thread-prefix`, `relay` and `decision-patterns` shape the thread of a
+session that runs in Slack.
 
 ### Routes
 
@@ -120,7 +145,8 @@ Each entry under `routes` sends a repository's posts to one channel.
 Slack's IDs say nothing to a reader, so put the workspace's and the
 channel's name in a YAML comment.
 
-You write `workspace` and `channel`, each on a line of its own. The
+You write `workspace` and `channel`, each on a line of its own, and
+`relay` when the route's sessions need a relay level of their own. The
 other keys of a route are the record of an approval, and only an
 approval writes them:
 
@@ -142,16 +168,60 @@ approval. The second route above is not approved yet.
 ### Idle timeout
 
 Every post and every wait for replies goes through a hub, a background
-process that the first command to need one starts. `idle-timeout` is
-how long the hub stays up with no request open, as a Go duration such
-as `90s`, `5m` or `1h`. Unset, it is `5m`. With `0` the hub exits as
-soon as its last request closes.
+process that the first command or session to need one starts.
+`idle-timeout` is how long the hub stays up with no request open, as a
+Go duration such as `90s`, `5m` or `1h`. Unset, it is `5m`. With `0`
+the hub exits as soon as its last request closes.
 
 A wait for replies is an open request for as long as it lasts, so the
-hub stays up while a command waits.
+hub stays up while a command waits, and for as long as a session runs
+in Slack.
+
+The end of a session's wait keeps the hub up a little longer, with any
+`idle-timeout`, `0` included, unless the session waits again sooner:
+
+- for up to 10 seconds after the session's connection to the hub
+  closed, which is how long the hub gives a session to come back, and
+  then until it has posted in the thread that the contact is lost, or
+  failed to, which takes longer when Slack limits the rate;
+- for up to 2 minutes after the hub itself ended the wait, in which it
+  keeps the button clicks made in the thread for the session's next
+  wait.
 
 The hub reads the value when it starts, so an edit takes effect at the
 next hub and not in one that is running.
+
+### Older plugin versions
+
+One hub serves every session on the machine, and each session keeps the
+plugin version it started with. After an update of the plugin, the hub
+and some of its sessions therefore differ in version.
+
+`older-clients` says how far below its own version the hub still serves
+a session or a command: a whole number of minor versions, or
+`same-major` for every lower version with the hub's major version.
+Unset, it is `2`. A lower patch version of the hub's own minor version
+is always served, and another major version never is.
+
+The hub refuses a session outside that bound and keeps running. The
+session shows the refusal once in its terminal, the hub posts it once
+in the session's thread, and the session sends nothing more to the hub:
+
+```text
+This session runs slack-remote-control 0.4.0, and the hub runs 0.7.0. Remote work over Slack is suspended for this session until it runs slack-remote-control 0.5.0 or later.
+```
+
+A session or command of a higher version than the hub's makes the hub
+give way. The hub finishes what it has open and exits, and the newer
+one starts a hub of its own version. The sessions of older versions
+then wait for replies at the new hub, which serves those within its
+bound.
+
+A hub that gives way writes the higher version to the file
+`min-hub-version` in `$XDG_STATE_HOME/slack-remote-control/`. A hub of
+a lower version than the file names exits as soon as it starts, so the
+hub never goes back to an older version by itself. Nothing deletes the
+file. To run an older plugin version, delete `min-hub-version` by hand.
 
 ## Channel approval
 
@@ -201,7 +271,7 @@ as it is now.
 
 A command that meets a changed channel fails with one line naming the
 approved and the current name or visibility. In each thread where a
-command was waiting for replies, the hub posts one notice:
+command or a session was waiting for replies, the hub posts one notice:
 
 ```text
 Paused: this channel was renamed from `remote-work` to `rw-old`. Waiting for a yes or no at the session's terminal.
@@ -209,8 +279,9 @@ Paused: this channel was renamed from `remote-work` to `rw-old`. Waiting for a y
 
 The notice means that the session no longer reads the thread and posts
 nothing more to it, until the person at its terminal approves the
-channel as it now is. A reply in Slack does not resume it, and the
-dialog does not open by itself: that person asks Claude to open it. The
+channel as it now is. A reply in Slack does not resume it. A session
+that runs in Slack opens the dialog at its terminal by itself, once.
+For a command, and after a no, that person asks Claude to open it. The
 notice holds nothing from the session.
 
 Replies written before an approval are never delivered. That covers
@@ -227,9 +298,193 @@ name: the ID decides which channel a route means.
 - A change that was undone while no session was listening. The check
   compares the record with the channel as it is now, so a channel that
   is back to its approved name and visibility passes, and replies
-  written during the change are delivered when a session resumes.
+  written during the change are delivered when a session resumes. A
+  session that had stopped for the change before it exited is the
+  exception: it drops them when it resumes.
 - A change in the moment between the check and Slack taking a post.
   Slack has no call that does both.
+
+## A session in Slack
+
+A session that opts in gets a thread of its own in its repository's
+channel. The thread carries the session's conversation, so a person
+away from the terminal reads what Claude said, answers it, and allows
+or denies tool use there.
+
+### Starting a session
+
+```bash
+SLACK_REMOTE_CONTROL=1 claude --dangerously-load-development-channels plugin:slack-remote-control@thevoskamps-remote-work
+```
+
+- A session opts in through `SLACK_REMOTE_CONTROL=1` in the environment
+  `claude` starts with. Unset, or with any other value, the plugin does
+  nothing in that session but open the approval dialog when asked.
+- A session needs
+  `--dangerously-load-development-channels plugin:slack-remote-control@thevoskamps-remote-work`
+  for Claude Code to take input from the plugin. Instead of typing it,
+  use the `cr` wrapper from cc-tools in
+  TheVoskamps/claude-plugins-marketplace.
+- The repository is the one the `origin` remote of the session's
+  starting directory names, and it needs a route.
+
+Folder trust, MCP server consent and the development-channels warning
+stay in the terminal: Claude Code asks them there when the session
+starts, and nothing in Slack answers them.
+
+When the session cannot reach Slack, such as for a missing route or an
+error in `config.yml`, the terminal shows one line that starts with
+`slack-remote-control:` and names the cause. The line is not repeated
+while the cause stays the same, and the session tries again at its next
+turn.
+
+### What appears in the thread
+
+The thread starts at the session's first turn. Its first message is the
+thread's name in bold, and under it the name of the session's directory
+and of the machine. The name is the session's title, or the name of its
+directory while it has no title, and follows a later change of the
+title.
+
+`thread-prefix`, a text at the top level of `config.yml`, is put before
+every thread's name with a colon, as in `laptop: fix the login test`.
+It tells one machine's threads from another's in a shared channel.
+
+The thread then holds:
+
+- What Claude ends each turn with, in Slack's formatting. A long text
+  arrives as several messages. One that ends with
+  `Still working: 2 in the background.` comes from a turn that left
+  work running.
+- The replies people make.
+- The permission prompts.
+- Lines about the session itself: its relay level, a held reply, a
+  pause for a changed channel, and its end or resume.
+
+### Which turns are posted
+
+The relay level decides which turns reach the thread:
+
+- `turns` posts what Claude ends every turn with. It is the level when
+  nothing sets one.
+- `decisions` posts only the turns that hold a decision.
+
+Permission prompts and the lines about the session itself are posted
+under both.
+
+Set the level in `config.yml` with `relay` at the top level, and for
+one route with `relay` in that route, which applies over the top-level
+one. Set it for one session with
+`/slack-remote-control:slack-relay decisions`, or by asking Claude for
+it, at the terminal or in the thread. The session's level applies over
+both, the thread shows it as `Relay: decisions.`, and a resumed session
+keeps it.
+
+`decision-patterns`, at the top level of `config.yml`, says what a
+decision is: a list of regular expressions in Go's RE2 syntax, which
+has no lookaround. A turn holds a decision when any pattern matches any
+one line of its text. Unset, the list is the one pattern
+`^(## )?Decision [0-9]+$`, which matches a line such as `Decision 3` or
+`## Decision 3`. A list in the file replaces it.
+
+### Answering in the thread
+
+Any human in the channel can answer, and can approve tool use. There is
+no list of allowed users: the channel's membership is the access
+control.
+
+A reply in the thread reaches the session as input, and Claude answers
+it in a turn of its own.
+
+A reply made while Claude is working is held until the turn ends: the
+thread shows `Held until the current turn ends.`, and the held replies
+are delivered in the order they were made, after the turn's own text is
+posted. Only an idle session starts a turn for a reply, and that turn
+is how the plugin knows Claude Code took the reply, so one handed over
+during a turn would go unconfirmed.
+
+This warning means that Claude Code started no turn within 10 seconds
+of a reply, which happens in a session started without the flag:
+
+```text
+Reply not delivered: this session is not accepting Slack input. Launch it with --dangerously-load-development-channels plugin:slack-remote-control@thevoskamps-remote-work, or use the cr wrapper from cc-tools in TheVoskamps/claude-plugins-marketplace.
+```
+
+Each such reply gets the warning, and is not handed over again.
+
+### Permission prompts
+
+When Claude Code asks permission for a tool use, the thread gets a
+message naming the tool, with a description, a preview of the tool's
+input, and an Allow and a Deny button. Answer it with a button, or with
+a reply of `yes <id>` or `no <id>`, where `<id>` is the five letters
+the message gives. `y` and `n` work too, in either case.
+
+The message then reads `Allowed by` or `Denied by`, the person and the
+tool, and loses its buttons. A prompt stays answerable at the terminal.
+One answered there reads `Answered at the terminal:` and the tool once
+a turn has ended with no work left running.
+
+A reply of that form whose id belongs to no open prompt is ordinary
+input.
+
+### When the channel changes
+
+A change of the channel's name or visibility stops the session's thread
+both ways: the session posts nothing and reads nothing until a person
+answers yes at the terminal. The session opens the approval dialog
+there by itself, once. After a no, or a dismissed dialog, the terminal
+shows:
+
+```text
+slack-remote-control: Slack stays stopped for this session. To change that, ask Claude to open the approval dialog.
+```
+
+Turns and replies from the pause are dropped, and so are button clicks
+and permission prompts. None is kept for later. A permission prompt
+from the pause is answered at the terminal.
+
+After a yes the thread shows
+`Channel approved again. Turns and replies from the pause were dropped.`
+and the session goes on in it. A yes given in another session ends the
+pause at this session's next turn.
+
+A session that starts on a route whose channel is not approved gets the
+dialog at its first turn, and its thread after a yes.
+
+A route edited to name another channel applies from the next session
+on. A running session stays in its thread.
+
+### Session end and resume
+
+| The thread shows | It means |
+| --- | --- |
+| `Session ended.` | The session exited, or its Claude Code went on with another session, which gets a thread of its own. |
+| `Contact with this session lost.` | The session's process stopped without exiting cleanly, and was not back within 10 seconds. |
+| `Session resumed.` | The session was resumed after it had exited. |
+| `Contact with this session reestablished.` | The session was resumed after its process had stopped without exiting cleanly. |
+
+Nothing is posted when the machine is turned off or goes to sleep, when
+Slack makes the hub connect again, when the hub restarts, when the
+plugin is updated, or while Slack's rate limit holds a post back. So a
+quiet thread does not show that its session is alive, and a reply in a
+thread whose session is gone gets no answer.
+
+A resumed session, as with `claude --resume`, continues in its thread
+and gets the replies made while it was away, unless it had stopped for
+a changed channel before it exited. It starts a new thread when its
+route names another channel by then.
+
+Session state lives in `sessions/<session ID>/session.yml` under
+`$XDG_STATE_HOME/slack-remote-control/`, readable by you alone. It
+names the thread, the last reply the session took and the session's
+relay level. Without the file, a resumed session starts a new thread.
+
+When the hub loses its connection to Slack other than at Slack's
+request, the terminal shows
+`slack-remote-control: Contact with Slack lost.`, and
+`slack-remote-control: Contact with Slack reestablished.` once it is
+back. The thread shows neither.
 
 ## Posting
 
@@ -252,8 +507,8 @@ Either failure says to ask Claude to open the approval dialog.
 ## Receiving replies
 
 The hub delivers the replies people make in a thread. It connects to a
-workspace over Slack's Socket Mode when a command first waits for
-replies there, and stays connected until it exits.
+workspace over Slack's Socket Mode when a command or a session first
+waits for replies there, and stays connected until it exits.
 
 ### Which replies are pushed
 
@@ -263,9 +518,11 @@ bots' posts are not pushed, the app's own posts included, and neither
 is the message that starts the thread.
 
 A reply made while the hub or its Slack connection was down is not
-lost. When the connection drops, the hub ends the waits of that
-workspace instead of hiding the gap, and a command that waits again
-gets what it missed from the thread's history, each reply once.
+lost. When Slack asks the hub to connect anew, the hub ends the waits
+of that workspace instead of hiding the gap, and a command or session
+that waits again gets what it missed from the thread's history, each
+reply once. On any other drop the waits stay open, and the hub reads
+the history itself once it is connected again.
 
 ### Testing the connection
 

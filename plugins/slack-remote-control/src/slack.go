@@ -16,8 +16,9 @@ import (
 	"time"
 )
 
-// slackRefusal is Slack's answer `ok: false`. Its text is Slack's error.
-type slackRefusal struct{ reason string }
+// slackRefusal is Slack's answer `ok: false` to a method. Its text is Slack's
+// error alone.
+type slackRefusal struct{ method, reason string }
 
 func (r *slackRefusal) Error() string { return r.reason }
 
@@ -30,7 +31,12 @@ func (l *slackRateLimit) Error() string {
 
 // temporary reports whether a failed Slack call may succeed when it is made
 // again: Slack gave no usable answer, or an error that names a passing trouble.
+// The hub's own answer to a client is no such failure.
 func temporary(err error) bool {
+	var answer *wireError
+	if errors.As(err, &answer) {
+		return false
+	}
 	var refusal *slackRefusal
 	if !errors.As(err, &refusal) {
 		return true
@@ -131,16 +137,32 @@ type slackMessage struct {
 	TS      string `json:"ts"`
 }
 
-// postMessage posts in a channel, or in one of its threads when threadTS is not
-// empty.
-func (s *slackClient) postMessage(ctx context.Context, botToken, channel, threadTS, text string) (slackMessage, error) {
-	var posted slackMessage
-	arguments := map[string]string{"channel": channel, "text": text}
-	if threadTS != "" {
-		arguments["thread_ts"] = threadTS
+// messageContent is a message to post or to rewrite.
+type messageContent struct {
+	Channel  string
+	ThreadTS string // the thread to post in, if any
+	TS       string // the message to rewrite, if any
+	Text     string
+	Blocks   json.RawMessage // nil for none
+}
+
+// sendMessage posts a message, or rewrites the one that content names.
+func (s *slackClient) sendMessage(ctx context.Context, botToken string, content messageContent) (slackMessage, error) {
+	var sent slackMessage
+	method := "chat.postMessage"
+	arguments := map[string]any{"channel": content.Channel, "text": content.Text}
+	if content.ThreadTS != "" {
+		arguments["thread_ts"] = content.ThreadTS
 	}
-	err := s.call(ctx, "chat.postMessage", botToken, arguments, &posted)
-	return posted, err
+	if content.TS != "" {
+		method = "chat.update"
+		arguments["ts"] = content.TS
+	}
+	if content.Blocks != nil {
+		arguments["blocks"] = content.Blocks
+	}
+	err := s.call(ctx, method, botToken, arguments, &sent)
+	return sent, err
 }
 
 // channelInfo returns what a channel is now. Its At is the time of Slack's
@@ -226,6 +248,22 @@ func compareTS(a, b string) int {
 	)
 }
 
+// beforeTS returns the message time just before ts.
+func beforeTS(ts string) string {
+	digits := []byte(ts)
+	for at := len(digits) - 1; at >= 0; at-- {
+		if digits[at] == '.' {
+			continue
+		}
+		if digits[at] > '0' {
+			digits[at]--
+			break
+		}
+		digits[at] = '9'
+	}
+	return string(digits)
+}
+
 // threadPage returns one page of a thread, its root message included, and the
 // cursor of the next page, which is empty after the last one.
 func (s *slackClient) threadPage(ctx context.Context, botToken, channel, threadTS, cursor string) ([]threadMessage, string, error) {
@@ -289,7 +327,7 @@ func (s *slackClient) send(ctx context.Context, method, token, contentType strin
 		return nil, fmt.Errorf("answer to %s, with HTTP status %d, is not Slack's JSON", method, response.StatusCode)
 	}
 	if !*envelope.OK {
-		return nil, &slackRefusal{envelope.Error}
+		return nil, &slackRefusal{method, envelope.Error}
 	}
 	if err := json.Unmarshal(body, result); err != nil {
 		return nil, fmt.Errorf("answer to %s is not Slack's JSON", method)

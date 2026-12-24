@@ -155,11 +155,24 @@ func storeTokens(dir, workspace string, pair tokenPair) error {
 }
 
 // replaceFile swaps in a new file, so that no reader sees a partly written one.
+// Its error names path and not the temporary file, whose name is another one on
+// each call.
 func replaceFile(path string, data []byte, mode os.FileMode) error {
+	naming := func(err error) error {
+		var onFile *fs.PathError
+		var onRename *os.LinkError
+		switch {
+		case errors.As(err, &onFile):
+			return &fs.PathError{Op: onFile.Op, Path: path, Err: onFile.Err}
+		case errors.As(err, &onRename):
+			return &fs.PathError{Op: onRename.Op, Path: path, Err: onRename.Err}
+		}
+		return err
+	}
 	// os.CreateTemp creates the file with mode 600.
 	temporary, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
 	if err != nil {
-		return err
+		return naming(err)
 	}
 	_, err = temporary.Write(data)
 	if err == nil {
@@ -168,12 +181,12 @@ func replaceFile(path string, data []byte, mode os.FileMode) error {
 	if err == nil {
 		err = temporary.Sync()
 	}
-	err = errors.Join(err, temporary.Close())
+	err = errors.Join(naming(err), naming(temporary.Close()))
 	if err == nil {
-		err = os.Rename(temporary.Name(), path)
+		err = naming(os.Rename(temporary.Name(), path))
 	}
 	if err != nil {
-		return errors.Join(err, os.Remove(temporary.Name()))
+		return errors.Join(err, naming(os.Remove(temporary.Name())))
 	}
 	return nil
 }

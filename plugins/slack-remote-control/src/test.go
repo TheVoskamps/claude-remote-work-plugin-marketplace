@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 )
@@ -23,7 +24,7 @@ func runTest(args []string, stdout io.Writer) error {
 		return err
 	}
 	client := newHubClient(dir)
-	posted, err := client.post(to, testText)
+	posted, err := client.message(context.Background(), about(to, opPost, "", testText))
 	if err != nil {
 		return fmt.Errorf("posting the test message: %w", err)
 	}

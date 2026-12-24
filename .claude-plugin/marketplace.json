@@ -8,7 +8,7 @@
     {
       "name": "slack-remote-control",
       "source": "./plugins/slack-remote-control",
-      "description": "Route a repository or an organization to a Slack channel, post to that channel and receive the replies in its threads"
+      "description": "Route a repository or an organization to a Slack channel, and hold a session's conversation and permission prompts in a thread of that channel"
     }
   ]
 }

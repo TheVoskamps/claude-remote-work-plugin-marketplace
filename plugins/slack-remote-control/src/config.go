@@ -4,33 +4,69 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
-// The keys of a route. A person writes the first two, and an approval the rest.
+// The keys of a route. A person writes the first three, and an approval the
+// rest. relayKey is also a top-level key.
 const (
 	workspaceKey  = "workspace"
 	channelKey    = "channel"
+	relayKey      = "relay"
 	approvedIDKey = "channel-approved-id"
 	nameKey       = "channel-name"
 	visibilityKey = "channel-visibility"
 	approvedAtKey = "channel-approved"
 )
 
+const (
+	olderClientsKey     = "older-clients"
+	decisionPatternsKey = "decision-patterns"
+	threadPrefixKey     = "thread-prefix"
+
+	sameMajor = "same-major" // a value of olderClientsKey
+)
+
+// The relay levels, which say which turns reach a session's thread.
+const (
+	relayTurns     = "turns"
+	relayDecisions = "decisions" // the turns that hold a decision
+)
+
+func isRelayLevel(text string) bool { return text == relayTurns || text == relayDecisions }
+
+func errRelayLevel(text string) error {
+	return fmt.Errorf("`%s` is %q, which is neither %s nor %s", relayKey, text, relayTurns, relayDecisions)
+}
+
 // route is the Slack channel a repository or an organization reports to.
 type route struct {
 	key        string // as config.yml writes it
 	workspace  string
 	channel    string
+	relay      string // empty when the route sets none
 	approvedID string // the channel that record is about
 	record     channelRecord
+}
+
+// reaches reports whether two routes name the same channel.
+func (r route) reaches(other route) bool {
+	return r.workspace == other.workspace && r.channel == other.channel
+}
+
+// sameApproval reports whether two routes to one channel hold the same record of
+// an approval.
+func (r route) sameApproval(other route) bool {
+	return r.approvedID == other.approvedID && r.record == other.record
 }
 
 // isApproved reports whether a person approved the route's channel. The record
@@ -40,10 +76,16 @@ func (r route) isApproved() bool {
 }
 
 type config struct {
-	path        string
-	idleTimeout time.Duration
-	routes      map[string]route // keyed by the lower-case route key
+	path             string
+	idleTimeout      time.Duration
+	olderClients     olderClients
+	relay            string
+	decisionPatterns []*regexp.Regexp
+	threadPrefix     string
+	routes           map[string]route // keyed by the lower-case route key
 }
+
+var defaultDecisionPattern = regexp.MustCompile(`^(## )?Decision [0-9]+$`)
 
 var routeKeyPattern = regexp.MustCompile(`^(repo:[^/\s]+/[^/\s]+/[^/\s]+|org:[^/\s]+/[^/\s]+)$`)
 
@@ -70,11 +112,24 @@ func parseConfig(data []byte) (*config, error) {
 	if err != nil {
 		return nil, err
 	}
-	parsed := &config{idleTimeout: defaultIdleTimeout, routes: map[string]route{}}
+	parsed := &config{
+		idleTimeout: defaultIdleTimeout, olderClients: defaultOlderClients, relay: relayTurns,
+		decisionPatterns: []*regexp.Regexp{defaultDecisionPattern}, routes: map[string]route{},
+	}
 	for _, entry := range entries {
 		switch entry.key {
 		case "idle-timeout":
 			parsed.idleTimeout, err = parseIdleTimeout(entry.value)
+		case olderClientsKey:
+			parsed.olderClients, err = parseOlderClients(entry.value)
+		case relayKey:
+			parsed.relay, err = parseRelay(entry.value)
+		case decisionPatternsKey:
+			parsed.decisionPatterns, err = parseDecisionPatterns(entry.value)
+		case threadPrefixKey:
+			if parsed.threadPrefix, err = yamlString(entry.value); err != nil {
+				err = fmt.Errorf("`%s` %w", threadPrefixKey, err)
+			}
 		case "routes":
 			err = parsed.addRoutes(entry.value)
 		default:
@@ -97,6 +152,66 @@ func parseIdleTimeout(node *yaml.Node) (time.Duration, error) {
 		return 0, fmt.Errorf("`idle-timeout` is %q, which is not a duration such as 5m", text)
 	}
 	return timeout, nil
+}
+
+func parseOlderClients(node *yaml.Node) (olderClients, error) {
+	text, err := yamlString(node)
+	if err != nil {
+		return olderClients{}, fmt.Errorf("`%s` %w; write a whole number or %s", olderClientsKey, err, sameMajor)
+	}
+	if text == sameMajor {
+		return olderClients{sameMajor: true}, nil
+	}
+	// A number out of range gives the highest one. ParseUint reports the range
+	// before it has seen what follows the digits.
+	minors, err := strconv.ParseUint(text, 10, 64)
+	if err != nil && (!errors.Is(err, strconv.ErrRange) || strings.Trim(text, "0123456789") != "") {
+		return olderClients{}, fmt.Errorf("`%s` is %q, which is neither a whole number of 0 or more nor %s", olderClientsKey, text, sameMajor)
+	}
+	return olderClients{minors: minors}, nil
+}
+
+func parseRelay(node *yaml.Node) (string, error) {
+	text, err := yamlString(node)
+	if err != nil {
+		return "", fmt.Errorf("`%s` %w", relayKey, err)
+	}
+	if !isRelayLevel(text) {
+		return "", errRelayLevel(text)
+	}
+	return text, nil
+}
+
+func parseDecisionPatterns(node *yaml.Node) ([]*regexp.Regexp, error) {
+	node = yamlTarget(node)
+	if node.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("`%s` is not a list", decisionPatternsKey)
+	}
+	var patterns []*regexp.Regexp
+	for _, item := range node.Content {
+		text, err := yamlString(item)
+		if err != nil {
+			return nil, fmt.Errorf("an entry of `%s` %w", decisionPatternsKey, err)
+		}
+		pattern, err := regexp.Compile(text)
+		if err != nil {
+			return nil, fmt.Errorf("`%s` has the pattern `%s`, which does not compile: %w", decisionPatternsKey, text, err)
+		}
+		patterns = append(patterns, pattern)
+	}
+	return patterns, nil
+}
+
+// holdsDecision reports whether any line of a turn's text matches a decision
+// pattern.
+func (c *config) holdsDecision(text string) bool {
+	for line := range strings.Lines(text) {
+		line = strings.TrimRight(line, "\r\n")
+		if slices.ContainsFunc(c.decisionPatterns, func(pattern *regexp.Regexp) bool { return pattern.MatchString(line) }) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *config) addRoutes(node *yaml.Node) error {
@@ -128,6 +243,11 @@ func parseRoute(entry yamlEntry) (route, error) {
 	for _, field := range fields {
 		var target *string
 		switch field.key {
+		case relayKey:
+			if parsed.relay, err = parseRelay(field.value); err != nil {
+				return parsed, fmt.Errorf("route `%s`: %w", entry.key, err)
+			}
+			continue
 		case workspaceKey:
 			target = &parsed.workspace
 		case channelKey:
@@ -217,7 +337,7 @@ func withApproval(data []byte, approved route, record channelRecord) ([]byte, er
 	if !exists {
 		return nil, fmt.Errorf("route `%s` is gone", approved.key)
 	}
-	if wanted.workspace != approved.workspace || wanted.channel != approved.channel {
+	if !wanted.reaches(approved) {
 		return nil, fmt.Errorf("route `%s` now names another workspace or channel", approved.key)
 	}
 	mapping, err := routeNode(data, key)
@@ -233,7 +353,7 @@ func withApproval(data []byte, approved route, record channelRecord) ([]byte, er
 	wanted.approvedID, wanted.record = approved.channel, record
 	before.routes[key] = wanted
 	after, err := parseConfig(edited)
-	if err != nil || after.idleTimeout != before.idleTimeout || !maps.Equal(after.routes, before.routes) {
+	if err != nil || !reflect.DeepEqual(after, before) {
 		return nil, fmt.Errorf("route `%s` is written in a form that cannot be edited; "+
 			"give it lines of its own for `workspace` and `channel`", approved.key)
 	}

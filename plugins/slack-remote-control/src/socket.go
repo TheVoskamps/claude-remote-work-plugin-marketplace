@@ -18,15 +18,18 @@ import (
 type opening struct {
 	done    chan struct{}
 	session *session
-	err     error // Slack refused the workspace's tokens
+	err     error         // Slack refused the workspace's tokens
+	closed  chan struct{} // closed once keepConnected has returned; the same for all its openings
 }
 
-func newOpening() *opening { return &opening{done: make(chan struct{})} }
+func newOpening(closed chan struct{}) *opening {
+	return &opening{done: make(chan struct{}), closed: closed}
+}
 
 // session is one Socket Mode connection, from Slack's hello until it drops.
 type session struct {
-	dropped context.Context // done once the connection drops
-	drop    context.CancelFunc
+	dropped context.Context // done once the connection drops, with errReconnect as its cause when Slack asked for that
+	drop    context.CancelCauseFunc
 
 	mu            sync.Mutex
 	subscriptions map[*subscription]bool
@@ -34,9 +37,17 @@ type session struct {
 
 func newSession() *session {
 	s := &session{subscriptions: map[*subscription]bool{}}
-	s.dropped, s.drop = context.WithCancel(context.Background())
+	s.dropped, s.drop = context.WithCancelCause(context.Background())
 	return s
 }
+
+// errReconnect means that Slack ended a connection to have the hub make a new
+// one.
+var errReconnect = errors.New("slack asked for a new connection")
+
+// toReconnect reports whether the connection dropped because Slack asked for a
+// new one.
+func (s *session) toReconnect() bool { return errors.Is(context.Cause(s.dropped), errReconnect) }
 
 func (s *session) join(sub *subscription) {
 	s.mu.Lock()
@@ -56,7 +67,7 @@ func (s *session) deliver(message threadMessage) {
 	defer s.mu.Unlock()
 	for sub := range s.subscriptions {
 		if sub.channel == message.Channel && message.isPersonsReply(sub.threadTS) {
-			sub.hold(message)
+			sub.hold(streamItem{reply: message})
 		}
 	}
 }
@@ -68,7 +79,7 @@ func (h *hub) openSession(ctx context.Context, workspace string, pair tokenPair)
 	h.mu.Lock()
 	next := h.openings[workspace]
 	if next == nil {
-		next = newOpening()
+		next = newOpening(make(chan struct{}))
 		h.openings[workspace] = next
 		go h.keepConnected(workspace, pair, next)
 	}
@@ -85,6 +96,7 @@ func (h *hub) openSession(ctx context.Context, workspace string, pair tokenPair)
 // drains or Slack refuses the tokens. It settles next, the opening in
 // h.openings, and puts a new one there each time the connection drops.
 func (h *hub) keepConnected(workspace string, pair tokenPair, next *opening) {
+	defer close(next.closed)
 	var retry backoff
 	for {
 		var open *session
@@ -99,15 +111,15 @@ func (h *hub) keepConnected(workspace string, pair tokenPair, next *opening) {
 		switch {
 		case h.drained.Err() != nil:
 			if open != nil {
-				open.drop()
+				open.drop(err)
 			}
 			return
 		case open != nil:
 			h.log.Printf("workspace %q: the connection to Slack dropped: %q", workspace, err.Error())
 			// A subscriber that sees the drop must find the new opening.
-			next = newOpening()
+			next = newOpening(next.closed)
 			h.setOpening(workspace, next)
-			open.drop()
+			open.drop(err)
 		case !temporary(err):
 			next.err = pairError(workspace, err)
 			h.setOpening(workspace, nil)
@@ -172,15 +184,6 @@ func (h *hub) runConnection(ctx context.Context, workspace string, pair tokenPai
 		if err := json.Unmarshal(data, &envelope); err != nil {
 			return errors.New("slack sent a message that is not its JSON")
 		}
-		if envelope.EnvelopeID != "" {
-			acknowledgement, err := json.Marshal(map[string]string{"envelope_id": envelope.EnvelopeID})
-			if err != nil {
-				return err
-			}
-			if err := connection.Write(ctx, websocket.MessageText, acknowledgement); err != nil {
-				return err
-			}
-		}
 		switch envelope.Type {
 		case "hello":
 			if open == nil {
@@ -188,7 +191,11 @@ func (h *hub) runConnection(ctx context.Context, workspace string, pair tokenPai
 				open = opened()
 			}
 		case "disconnect":
-			return fmt.Errorf("slack ended it: %s", envelope.Reason)
+			// With any other reason Slack wants the hub to connect again.
+			if envelope.Reason == "link_disabled" {
+				return errors.New("slack ended it: Socket Mode is turned off for the app")
+			}
+			return fmt.Errorf("%w: %s", errReconnect, envelope.Reason)
 		case "events_api":
 			var payload struct {
 				Event threadMessage `json:"event"`
@@ -197,6 +204,20 @@ func (h *hub) runConnection(ctx context.Context, workspace string, pair tokenPai
 				h.log.Printf("workspace %q: an event is not a message: %q", workspace, err.Error())
 			} else if open != nil {
 				open.deliver(payload.Event)
+			}
+		case eventInteractive:
+			if err := h.deliverInteraction(workspace, envelope.EnvelopeID, envelope.Payload); err != nil {
+				h.log.Printf("workspace %q: an interaction is not about a message: %q", workspace, err.Error())
+			}
+		}
+		// Slack sends nothing again that was acknowledged, so its subscribers have it by now.
+		if envelope.EnvelopeID != "" {
+			acknowledgement, err := json.Marshal(map[string]string{"envelope_id": envelope.EnvelopeID})
+			if err != nil {
+				return err
+			}
+			if err := connection.Write(ctx, websocket.MessageText, acknowledgement); err != nil {
+				return err
 			}
 		}
 	}

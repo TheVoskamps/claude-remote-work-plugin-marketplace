@@ -30,12 +30,14 @@ const (
 
 // hub serves every workspace's requests over one listening socket.
 type hub struct {
-	slack       *slackClient
-	tokens      map[string]tokenPair
-	idleTimeout time.Duration
-	starter     string
-	log         *log.Logger // a value the hub did not write itself is logged with %q, which keeps an event on one line
-	listener    net.Listener
+	slack        *slackClient
+	dir          string // the state directory
+	tokens       map[string]tokenPair
+	idleTimeout  time.Duration
+	olderClients olderClients
+	starter      string
+	log          *log.Logger // a text from a client or Slack that can hold a line break is logged with %q
+	listener     net.Listener
 
 	channels turns // one post at a time per channel
 	checks   turns // one token check at a time per workspace
@@ -49,8 +51,10 @@ type hub struct {
 	checked        map[string]bool     // the workspaces whose pair Slack accepted
 	openings       map[string]*opening // by workspace; nil while nothing connects
 	subscriptions  map[*subscription]bool
+	finals         map[thread]*waitingFinal
+	suspended      map[thread]bool // the threads that get no other notice that a version is not served
 	draining       bool
-	open           int // open requests and notices still to post
+	open           int // open requests, messages the hub itself has still to post, and waits in finals
 	connections    int
 	idleSince      time.Time
 	idleFor        time.Duration
@@ -58,8 +62,13 @@ type hub struct {
 	leaveWhenAlone bool // the starting client's pair was missing or refused
 }
 
+// errSuperseded means that a hub of a higher version has to run, so that this
+// one must not.
+var errSuperseded = errors.New("a newer version has taken over")
+
 // runHub is the `hub` command. It reports to the client that started it on
-// stdout: hubReady, its error, or nothing when another hub holds the lock.
+// stdout: hubReady, serveHub's error, or nothing when another hub holds the lock
+// or a hub of a higher version has to run.
 func runHub(args []string, stdout io.Writer) error {
 	// A client may be gone before its hub reports to it.
 	signal.Ignore(syscall.SIGPIPE)
@@ -67,7 +76,7 @@ func runHub(args []string, stdout io.Writer) error {
 		return err
 	}
 	err := serveHub(stdout)
-	if errors.Is(err, syscall.EWOULDBLOCK) {
+	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, errSuperseded) {
 		return nil
 	}
 	if err != nil {
@@ -77,7 +86,8 @@ func runHub(args []string, stdout io.Writer) error {
 }
 
 // serveHub runs a hub until it has drained. Its error wraps
-// syscall.EWOULDBLOCK when another hub holds the lock.
+// syscall.EWOULDBLOCK when another hub holds the lock, and is errSuperseded when
+// a hub of a higher version has to run.
 func serveHub(stdout io.Writer) error {
 	dir, err := stateDir()
 	if err != nil {
@@ -89,6 +99,14 @@ func serveHub(stdout io.Writer) error {
 	}
 	defer func() { _ = lock.Close() }()
 
+	// A hub writes this version while it holds the lock, so it is read under it.
+	lowest, err := readMinHubVersion(dir)
+	if err != nil {
+		return err
+	}
+	if lowest != "" && compareVersions(version, lowest) < 0 {
+		return errSuperseded
+	}
 	loaded, err := loadConfig()
 	if err != nil {
 		return err
@@ -115,8 +133,10 @@ func serveHub(stdout io.Writer) error {
 		return fmt.Errorf("sending crashes to the log: %w", err)
 	}
 	h := newHub(listener, log.New(logFile, fmt.Sprintf("[%d] ", os.Getpid()), log.LstdFlags|log.Lmsgprefix))
+	h.dir = dir
 	h.tokens = tokens
 	h.idleTimeout = loaded.idleTimeout
+	h.olderClients = loaded.olderClients
 	h.starter = os.Getenv(starterEnv)
 
 	_, _ = fmt.Fprintln(stdout, hubReady)
@@ -151,6 +171,8 @@ func newHub(listener net.Listener, logger *log.Logger) *hub {
 		checked:       map[string]bool{},
 		openings:      map[string]*opening{},
 		subscriptions: map[*subscription]bool{},
+		finals:        map[thread]*waitingFinal{},
+		suspended:     map[thread]bool{},
 	}
 	h.lastLeft = sync.NewCond(&h.mu)
 	h.drained, h.drain = context.WithCancel(context.Background())
@@ -207,7 +229,8 @@ func (h *hub) beginDrain(reason string) {
 	})
 }
 
-// enter counts a request, or a notice still to post, as open.
+// enter counts a request, or a message the hub itself has still to post, as
+// open.
 func (h *hub) enter() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -221,17 +244,18 @@ func (h *hub) isDraining() bool {
 	return h.draining
 }
 
+// leave ends what enter counted.
 func (h *hub) leave() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.open--
-	if h.open > 0 {
-		return
+	if h.open == 0 {
+		h.lastLeft.Broadcast()
+		if !h.draining {
+			h.startIdling(h.idleTimeout)
+		}
 	}
-	h.lastLeft.Broadcast()
-	if !h.draining {
-		h.startIdling(h.idleTimeout)
-	}
+	h.mu.Unlock()
+	h.drainWhenAlone()
 }
 
 // startIdling starts the wait after which a hub with no open request drains.
@@ -253,7 +277,7 @@ func (h *hub) startIdling(wait time.Duration) {
 }
 
 // connectionChanged counts connections, and drains a hub that has no more
-// reason to live once the last one closes.
+// reason to live.
 func (h *hub) connectionChanged(_ net.Conn, state http.ConnState) {
 	h.mu.Lock()
 	switch state {
@@ -262,7 +286,16 @@ func (h *hub) connectionChanged(_ net.Conn, state http.ConnState) {
 	case http.StateClosed:
 		h.connections--
 	}
-	alone := h.leaveWhenAlone && h.connections == 0 && !h.draining
+	h.mu.Unlock()
+	h.drainWhenAlone()
+}
+
+// drainWhenAlone drains a hub whose starting client's pair was missing or
+// refused, once no client is connected and the hub has no message of its own
+// still to post.
+func (h *hub) drainWhenAlone() {
+	h.mu.Lock()
+	alone := h.leaveWhenAlone && h.connections == 0 && h.open == 0 && !h.draining
 	if alone {
 		h.draining = true
 	}
@@ -276,6 +309,20 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.enter()
 	defer h.leave()
 
+	// Another version may use another method or path, so the version comes
+	// first.
+	clientVersion := r.Header.Get(protocolHeader)
+	if versionPattern.MatchString(clientVersion) {
+		order := compareVersions(clientVersion, version)
+		if order > 0 {
+			h.giveWay(w, r, clientVersion)
+			return
+		}
+		if order < 0 && !h.olderClients.serves(version, clientVersion) {
+			h.fail(w, r, h.refuseOlder(w, r, clientVersion))
+			return
+		}
+	}
 	request, failure := readHubRequest(w, r)
 	if failure == nil && h.isDraining() {
 		failure = errSendAgain
@@ -292,13 +339,16 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, current)
-	case opPost:
-		posted, failure := h.post(r.Context(), request)
+	case opPost, opUpdate:
+		sent, failure := h.post(r.Context(), request)
 		if failure != nil {
 			h.fail(w, r, failure)
 			return
 		}
-		writeJSON(w, http.StatusOK, posted)
+		writeJSON(w, http.StatusOK, sent)
+	case opEnd:
+		h.end(request, r.Header.Get(starterHeader))
+		writeJSON(w, http.StatusAccepted, struct{}{})
 	case opRestart:
 		h.restart(w)
 	case opSubscribe:
@@ -308,22 +358,145 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// giveWay refuses the request of a client with a higher version than the hub's,
+// and drains, so that the client starts a hub of its own version.
+func (h *hub) giveWay(w http.ResponseWriter, r *http.Request, clientVersion string) {
+	h.mu.Lock()
+	h.draining = true
+	err := raiseMinHubVersion(h.dir, clientVersion)
+	h.mu.Unlock()
+	if err != nil {
+		h.log.Printf("recording the lowest hub version: %v", err)
+	}
+	h.fail(w, r, &wireError{codeProtocolMismatch, fmt.Sprintf("the client has version %s and the hub version %s, which exits", clientVersion, version)})
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		h.log.Printf("answering a newer client: %v", err)
+	}
+	h.beginDrain("a client has version " + clientVersion)
+}
+
+// refuseOlder returns the refusal of a client whose version is too low. It has the
+// refusal posted in the thread that the request names, if that thread is to get
+// one.
+func (h *hub) refuseOlder(w http.ResponseWriter, r *http.Request, clientVersion string) *wireError {
+	refusal := &wireError{codeProtocolMismatch, h.olderClients.refusal(version, clientVersion)}
+	body, failure := readBody(w, r)
+	var request hubRequest
+	if failure != nil || json.Unmarshal(body, &request) != nil ||
+		request.Workspace == "" || request.Channel == "" || request.ThreadTS == "" || request.checkApproved() != nil {
+		return refusal
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.draining && !h.suspended[request.thread()] {
+		h.suspended[request.thread()] = true
+		h.open++
+		go h.postRefusal(&request, refusal.Message)
+	}
+	return refusal
+}
+
+// postRefusal posts text in the thread of a request whose version is not served,
+// once the channel has passed its check. It outlasts temporary failures, and
+// gives up on any other and when the hub drains. Its caller has counted it as an
+// open request.
+func (h *hub) postRefusal(request *hubRequest, text string) {
+	defer h.leave()
+	notice := messageContent{Channel: request.Channel, ThreadTS: request.ThreadTS, Text: text}
+	pair, err := h.storedPair(request.Workspace)
+	if err == nil {
+		err = h.outlast(h.drained, request, "posting that a version is not served", func() error {
+			current, err := h.slack.channelInfo(h.drained, pair.Bot, request.Channel)
+			if err == nil {
+				err = h.compare(request, current)
+			}
+			if err != nil {
+				return err
+			}
+			if h.drained.Err() != nil {
+				return errSendAgain
+			}
+			_, err = h.slack.sendMessage(context.Background(), pair.Bot, notice)
+			return err
+		})
+	}
+	var failure *wireError
+	if errors.As(err, &failure) && failure.Code == codeChannelChanged {
+		h.mu.Lock()
+		delete(h.suspended, request.thread()) // A later request may find the channel approved.
+		h.mu.Unlock()
+	}
+	if err != nil {
+		h.log.Printf("workspace %q channel %q: dropped the notice that a version is not served: %q", request.Workspace, request.Channel, err.Error())
+		return
+	}
+	h.log.Printf("workspace %q channel %q: posted the notice that a version is not served", request.Workspace, request.Channel)
+}
+
+// end drops the `final` of a thread's subscribers and has the request's text, if
+// any, posted in the thread. It waits for neither Slack nor the client, whose
+// starterHeader is starter.
+func (h *hub) end(request *hubRequest, starter string) {
+	h.dropFinals(request.thread())
+	if request.Text == "" {
+		return
+	}
+	h.enter()
+	go func() {
+		defer h.leave()
+		if _, failure := h.post(h.drained, request); failure != nil {
+			h.leaveWithStarter(starter, failure)
+		}
+	}()
+}
+
 // readHubRequest returns the request once its protocol, operation and
 // arguments are right.
 func readHubRequest(w http.ResponseWriter, r *http.Request) (*hubRequest, *wireError) {
-	// Another version may use another method or path, so the version comes
-	// first.
-	clientVersion := r.Header.Get(protocolHeader)
-	if clientVersion != "" && clientVersion != version {
-		return nil, &wireError{codeProtocolMismatch, fmt.Sprintf("the client speaks version %s and the hub version %s", clientVersion, version)}
-	}
 	if r.Method != http.MethodPost || r.URL.Path != "/" {
 		return nil, &wireError{codeBadRequest, fmt.Sprintf("the hub answers only POST /, not %s %s", r.Method, r.URL.Path)}
 	}
-	if clientVersion == "" {
-		return nil, &wireError{codeBadRequest, "the request has no " + protocolHeader + " header"}
+	if clientVersion := r.Header.Get(protocolHeader); !versionPattern.MatchString(clientVersion) {
+		return nil, &wireError{codeBadRequest, fmt.Sprintf("the header %s is %q, which is not a version", protocolHeader, clientVersion)}
+	}
+	body, failure := readBody(w, r)
+	if failure != nil {
+		return nil, failure
 	}
 
+	var request hubRequest
+	if err := json.Unmarshal(body, &request); err != nil {
+		return nil, &wireError{codeBadRequest, "the body is not a JSON object with the arguments of an operation"}
+	}
+	required := map[string]string{"op": request.Op}
+	switch request.Op {
+	case "", opRestart:
+	case opChannel:
+		required["workspace"], required["channel"] = request.Workspace, request.Channel
+	case opPost:
+		required["workspace"], required["channel"], required["text"] = request.Workspace, request.Channel, request.Text
+	case opUpdate:
+		required["workspace"], required["channel"], required["text"] = request.Workspace, request.Channel, request.Text
+		required["ts"] = request.TS
+	case opEnd, opSubscribe:
+		required["workspace"], required["channel"], required["thread_ts"] = request.Workspace, request.Channel, request.ThreadTS
+	default:
+		return nil, &wireError{codeUnknownOp, fmt.Sprintf("the hub has no operation %q", request.Op)}
+	}
+	for _, name := range []string{"op", "workspace", "channel", "text", "ts", "thread_ts"} {
+		if value, needed := required[name]; needed && value == "" {
+			return nil, &wireError{codeBadRequest, fmt.Sprintf("the argument %q is missing", name)}
+		}
+	}
+	if request.Op != opRestart && request.Op != opChannel {
+		if err := request.checkApproved(); err != nil {
+			return nil, &wireError{codeBadRequest, err.Error()}
+		}
+	}
+	return &request, nil
+}
+
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, *wireError) {
 	connection := http.NewResponseController(w)
 	if err := connection.SetReadDeadline(time.Now().Add(bodyTimeout)); err != nil {
 		return nil, &wireError{codeBadRequest, "the request could not be read: " + err.Error()}
@@ -337,34 +510,7 @@ func readHubRequest(w http.ResponseWriter, r *http.Request) (*hubRequest, *wireE
 	if err := connection.SetReadDeadline(time.Time{}); err != nil {
 		return nil, &wireError{codeBadRequest, "the request could not be read: " + err.Error()}
 	}
-
-	var request hubRequest
-	if err := json.Unmarshal(body, &request); err != nil {
-		return nil, &wireError{codeBadRequest, "the body is not a JSON object with text arguments"}
-	}
-	required := map[string]string{"op": request.Op}
-	switch request.Op {
-	case "", opRestart:
-	case opChannel:
-		required["workspace"], required["channel"] = request.Workspace, request.Channel
-	case opPost:
-		required["workspace"], required["channel"], required["text"] = request.Workspace, request.Channel, request.Text
-	case opSubscribe:
-		required["workspace"], required["channel"], required["thread_ts"] = request.Workspace, request.Channel, request.ThreadTS
-	default:
-		return nil, &wireError{codeUnknownOp, fmt.Sprintf("the hub has no operation %q", request.Op)}
-	}
-	for _, name := range []string{"op", "workspace", "channel", "text", "thread_ts"} {
-		if value, needed := required[name]; needed && value == "" {
-			return nil, &wireError{codeBadRequest, fmt.Sprintf("the argument %q is missing", name)}
-		}
-	}
-	if request.Op == opPost || request.Op == opSubscribe {
-		if err := request.checkApproved(); err != nil {
-			return nil, &wireError{codeBadRequest, err.Error()}
-		}
-	}
-	return &request, nil
+	return body, nil
 }
 
 func (r *hubRequest) checkApproved() error {
@@ -385,17 +531,22 @@ func (r *hubRequest) checkApproved() error {
 var errSendAgain = &wireError{codeSendAgain, "the hub is restarting and did not carry out the request; send it again"}
 
 func (h *hub) fail(w http.ResponseWriter, r *http.Request, failure *wireError) {
-	switch failure.Code {
-	case codeProtocolMismatch:
+	if failure.Code == codeProtocolMismatch {
 		w.Header().Set("Upgrade", programName+"/"+version)
-	case codeNoTokens, codeTokensRefused:
-		if h.starter != "" && r.Header.Get(starterHeader) == h.starter {
-			h.mu.Lock()
-			h.leaveWhenAlone = true
-			h.mu.Unlock()
-		}
 	}
+	h.leaveWithStarter(r.Header.Get(starterHeader), failure)
 	writeJSON(w, codeStatus[failure.Code], errorBody{failure})
+}
+
+// leaveWithStarter sets leaveWhenAlone when a request failed for a missing or
+// refused pair and its starterHeader is that of the client that started the hub.
+func (h *hub) leaveWithStarter(starter string, failure *wireError) {
+	if h.starter == "" || starter != h.starter || failure.Code != codeNoTokens && failure.Code != codeTokensRefused {
+		return
+	}
+	h.mu.Lock()
+	h.leaveWhenAlone = true
+	h.mu.Unlock()
 }
 
 // restart answers before the hub drains. It refuses new posts before it
@@ -411,9 +562,10 @@ func (h *hub) restart(w http.ResponseWriter) {
 	h.beginDrain("a restart was asked for")
 }
 
-// post sends a message in its channel's turn, waiting as long as Slack's rate
-// limit asks. It gives up when the client disconnects or the hub drains, except
-// on a chat.postMessage call that has already gone out.
+// post posts or rewrites a message in its channel's turn, waiting as long as
+// Slack's rate limit asks. It gives up when the client disconnects or the hub
+// drains, except on a chat.postMessage or chat.update call that has already gone
+// out.
 func (h *hub) post(client context.Context, request *hubRequest) (*slackMessage, *wireError) {
 	ctx, cancel := context.WithCancel(client)
 	defer cancel()
@@ -451,8 +603,17 @@ func (h *hub) waitOutLimits(ctx context.Context, request *hubRequest, call func(
 	}
 }
 
-// sendOnce checks the channel and posts to it. It returns errSendAgain when ctx
-// ends before the post has gone out.
+// content returns the message of a request that has one.
+func (r *hubRequest) content() messageContent {
+	content := messageContent{Channel: r.Channel, ThreadTS: r.ThreadTS, Text: r.Text, Blocks: r.Blocks}
+	if r.Op == opUpdate {
+		content.ThreadTS, content.TS = "", r.TS
+	}
+	return content
+}
+
+// sendOnce checks the channel and sends the message. When ctx has ended by the
+// time of the check's result, it sends nothing and returns errSendAgain.
 func (h *hub) sendOnce(ctx context.Context, request *hubRequest) (*slackMessage, error) {
 	pair, err := h.checkedPair(ctx, request.Workspace)
 	if err == nil {
@@ -465,12 +626,16 @@ func (h *hub) sendOnce(ctx context.Context, request *hubRequest) (*slackMessage,
 		return nil, err
 	}
 	// Ending this call early would leave unknown whether Slack took the post.
-	posted, err := h.slack.postMessage(context.WithoutCancel(ctx), pair.Bot, request.Channel, "", request.Text)
+	sent, err := h.slack.sendMessage(context.WithoutCancel(ctx), pair.Bot, request.content())
 	if err != nil {
 		return nil, err
 	}
-	h.log.Printf("workspace %q channel %q: posted %q", request.Workspace, posted.Channel, posted.TS)
-	return &posted, nil
+	did := "posted"
+	if request.Op == opUpdate {
+		did = "rewrote"
+	}
+	h.log.Printf("workspace %q channel %q: %s %q", request.Workspace, sent.Channel, did, sent.TS)
+	return &sent, nil
 }
 
 // checkBeforePost checks the channel. Any refusal is a slack-error, one about
@@ -515,7 +680,7 @@ func (h *hub) channel(client context.Context, request *hubRequest) (*channelReco
 }
 
 func refusedChannel(request *hubRequest, err error) string {
-	return fmt.Sprintf("Slack refused to describe channel %s: %s", request.Channel, err)
+	return fmt.Sprintf("Slack refused conversations.info for channel %s: %s", request.Channel, err)
 }
 
 // refusedRead turns the error of a call that reads with the bot token into the
@@ -544,7 +709,7 @@ func (h *hub) compare(request *hubRequest, current channelRecord) error {
 }
 
 // describe turns the error of a request into the answer to its client. A refusal
-// that is not yet a *wireError is a post's.
+// that is not yet a *wireError is a post's or an update's.
 func (h *hub) describe(request *hubRequest, err error) *wireError {
 	if err == nil {
 		return nil
@@ -554,7 +719,7 @@ func (h *hub) describe(request *hubRequest, err error) *wireError {
 	switch {
 	case errors.As(err, &known):
 	case errors.As(err, &refusal):
-		known = &wireError{codeSlackError, fmt.Sprintf("Slack refused the post to channel %s: %s", request.Channel, refusal.reason)}
+		known = &wireError{codeSlackError, fmt.Sprintf("Slack refused %s for channel %s: %s", refusal.method, request.Channel, refusal.reason)}
 	default:
 		known = &wireError{codeSlackUnreachable, err.Error()}
 	}
@@ -636,5 +801,5 @@ func pairError(workspace string, err error) error {
 	if !errors.As(err, &failure) || !errors.As(err, &refusal) {
 		return err
 	}
-	return &wireError{codeTokensRefused, fmt.Sprintf("Slack refused the %s token of workspace %s: %s", failure.token, workspace, failure)}
+	return &wireError{codeTokensRefused, fmt.Sprintf("Slack refused the %s token of workspace %s: %s (%s)", failure.token, workspace, failure, refusal.method)}
 }

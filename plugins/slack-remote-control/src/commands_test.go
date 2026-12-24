@@ -121,7 +121,8 @@ func TestConnectFromNothing(t *testing.T) {
 
 	w.config("routes:\n  org:h/o: " + approvedRoute("T1", "C1") + "\n")
 	w.post("C1", "hello")
-	if got := w.slack.made("chat.postMessage"); len(got) != 1 || got[0] != (slackCall{"chat.postMessage", "xoxb-good-T1", "C1", "hello", ""}) {
+	if got := w.slack.made("chat.postMessage"); len(got) != 1 ||
+		got[0] != (slackCall{method: "chat.postMessage", token: "xoxb-good-T1", channel: "C1", text: "hello", posted: got[0].posted}) {
 		t.Errorf("Slack got %v", got)
 	}
 }

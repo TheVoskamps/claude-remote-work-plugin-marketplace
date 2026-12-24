@@ -8,13 +8,22 @@ import (
 
 // hubRequest is the body of a request to the hub.
 type hubRequest struct {
-	Op        string         `json:"op"`
-	Workspace string         `json:"workspace,omitempty"`
-	Channel   string         `json:"channel,omitempty"`
-	Approved  *channelRecord `json:"approved,omitempty"` // the route's record of the channel
-	Text      string         `json:"text,omitempty"`
-	ThreadTS  string         `json:"thread_ts,omitempty"`
-	After     string         `json:"after,omitempty"` // the newest reply a subscriber has seen
+	Op        string          `json:"op"`
+	Workspace string          `json:"workspace,omitempty"`
+	Channel   string          `json:"channel,omitempty"`
+	Approved  *channelRecord  `json:"approved,omitempty"` // the route's record of the channel
+	Text      string          `json:"text,omitempty"`
+	Blocks    json.RawMessage `json:"blocks,omitempty"`
+	ThreadTS  string          `json:"thread_ts,omitempty"`
+	TS        string          `json:"ts,omitempty"`    // the message to update
+	After     string          `json:"after,omitempty"` // a subscriber gets only replies newer than this, if given
+	Final     *finalReply     `json:"final,omitempty"`
+}
+
+// finalReply is what a subscriber asks the hub to post in its thread should it
+// disconnect and nobody subscribe to the thread again.
+type finalReply struct {
+	Text string `json:"text"`
 }
 
 const (
@@ -29,8 +38,8 @@ const (
 	// the request's approved record says.
 	codeChannelChanged = "channel-changed"
 	// codeSendAgain promises that the hub did not carry out the request: a post
-	// did not reach Slack, and a subscribe opened no stream. It is the
-	// only code on which a client sends the request again.
+	// did not reach Slack, and a subscribe opened no stream. A client may send the
+	// request again on it.
 	codeSendAgain = "send-again"
 )
 

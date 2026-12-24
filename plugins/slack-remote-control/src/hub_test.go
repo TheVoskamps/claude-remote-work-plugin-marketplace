@@ -85,9 +85,11 @@ func TestErrorTable(t *testing.T) {
 		{"POST", "/", version, postBody("T3", "C1", "x"), codeTokensRefused, "app-level token of workspace T3: invalid_auth"},
 		{"GET", "/", "", good, codeBadRequest, "GET"},
 		{"POST", "/post", "", good, codeBadRequest, "/post"},
-		{"POST", "/", "9.9.9", good, codeProtocolMismatch, "9.9.9"},
-		{"GET", "/", "9.9.9", good, codeProtocolMismatch, "9.9.9"},
-		{"POST", "/post", "9.9.9", good, codeProtocolMismatch, "9.9.9"},
+		{"POST", "/", "new", good, codeBadRequest, `"new"`},
+		{"POST", "/", version, `{"op":"update","workspace":"T1","channel":"C1","text":"x"}`, codeBadRequest, "ts"},
+		{"POST", "/", version, `{"op":"update","workspace":"T1","channel":"C1","text":"x","ts":"1.0"}`, codeBadRequest, "approved"},
+		{"POST", "/", version, `{"op":"end","workspace":"T1","channel":"C1","text":"x"}`, codeBadRequest, "thread_ts"},
+		{"POST", "/", version, `{"op":"end","workspace":"T1","channel":"C1","text":"x","thread_ts":"1.0"}`, codeBadRequest, "approved"},
 		{"POST", "/", version, postBody("T1", "Cerror", "x"), codeSlackError, "not_in_channel"},
 		{"POST", "/", version, postBody("T1", "Chtml", "x"), codeSlackUnreachable, "500"},
 		{"POST", "/", version, postBody("T1", "Cnotok", "x"), codeSlackUnreachable, "JSON"},
@@ -97,33 +99,8 @@ func TestErrorTable(t *testing.T) {
 		if says := wantCode(t, response, body, test.code); !strings.Contains(says, test.says) {
 			t.Errorf("the message is %q; want it to say %q", says, test.says)
 		}
-		wantUpgrade := ""
-		if test.code == codeProtocolMismatch {
-			wantUpgrade = "slack-remote-control/" + version
-		}
-		if got := response.Header.Get("Upgrade"); got != wantUpgrade {
+		if got := response.Header.Get("Upgrade"); got != "" {
 			t.Errorf("%s: the Upgrade header is %q", test.code, got)
-		}
-	}
-}
-
-func TestClientOfAnotherVersion(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		hub, client string
-		update      bool
-	}{{"0.10.0", "0.9.0", true}, {"0.9.0", "0.10.0", false}} {
-		w := newWorld(t)
-		w.routed("T1", goodPair("T1"), "5m", "C1")
-		w.set(versionEnv, test.hub)
-		w.startHub()
-		w.set(versionEnv, test.client)
-		status, _, stderr := w.run("post", "--repo=h/o/C1", "x")
-		if status != 1 || !strings.Contains(stderr, test.hub) || !strings.Contains(stderr, test.client) {
-			t.Errorf("post exits %d with %q", status, stderr)
-		}
-		if strings.Contains(stderr, "update") != test.update {
-			t.Errorf("hub %s, client %s: the message is %q", test.hub, test.client, stderr)
 		}
 	}
 }
@@ -252,6 +229,80 @@ func TestMissingPairEndsTheHubOnceNoClientIsConnected(t *testing.T) {
 		t.Errorf("with a client still connected the hub answers %s", body)
 	}
 	other.Close()
+	eventually(t, "the hub exits", func() bool { return !w.hubRunning() })
+}
+
+func TestFailedEndEndsTheHubItsClientStarted(t *testing.T) {
+	t.Parallel()
+	for name, pair := range map[string]*tokenPair{
+		"missing": nil, "refused": {App: "xapp-good-T1", Bot: "xoxb-bad-T1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			w.routed("T2", goodPair("T2"), "5m", "C2")
+			if pair != nil {
+				w.store("T1", *pair)
+			}
+			w.set(starterEnv, "me")
+			w.startHub()
+			for _, starter := range []string{"another", "me"} {
+				request, _ := http.NewRequest("POST", "http://hub/", strings.NewReader(endBody("over")))
+				request.Header.Set(protocolHeader, version)
+				request.Header.Set(starterHeader, starter)
+				client := &http.Client{Transport: &http.Transport{DialContext: w.dial, DisableKeepAlives: true}}
+				response, err := client.Do(request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				response.Body.Close()
+				if starter == "me" {
+					break
+				}
+				time.Sleep(200 * time.Millisecond)
+				if !w.hubRunning() {
+					t.Fatal("the end of another client ended the hub")
+				}
+			}
+			eventually(t, "the hub exits", func() bool { return !w.hubRunning() })
+		})
+	}
+}
+
+func TestHubWithoutAPairPostsAnEndFirst(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.routed("T9", goodPair("T9"), "5m", "C9")
+	w.store("T1", goodPair("T1"))
+	refusing, refuse, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	w.slack.setAnswer(func(call slackCall) slackAnswer {
+		switch {
+		case call.method == "auth.test" && strings.HasSuffix(call.token, "T9"):
+			close(refusing)
+			<-refuse
+			return slackAnswer{body: `{"ok":false,"error":"account_inactive"}`}
+		case call.method == "conversations.info":
+			<-release
+		}
+		return slackAnswer{}
+	})
+	client := w.start("post", "--repo=h/o/C9", "x")
+	<-refusing
+	if response, body := w.request(nil, "POST", "/", version, endBody("over")); response.StatusCode != 202 {
+		t.Errorf("end answers %s", body)
+	}
+	close(refuse)
+	if status, _, stderr := client.ended(t); status != 1 || !strings.Contains(stderr, "account_inactive") {
+		t.Errorf("post exits %d with %q", status, stderr)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if !w.hubRunning() {
+		t.Error("the hub exited with an end to post")
+	}
+	close(release)
+	if posts := w.notices(1); posts[0].text != "over" {
+		t.Errorf("Slack got %v", posts)
+	}
 	eventually(t, "the hub exits", func() bool { return !w.hubRunning() })
 }
 
