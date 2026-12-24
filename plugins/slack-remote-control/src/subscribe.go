@@ -576,8 +576,8 @@ func (h *hub) outlast(ctx context.Context, request *hubRequest, doing string, ca
 // sendItems sends what the stream wants of the history, and then of what the
 // subscription collects. It checks the channel before it sends an item that the
 // subscription collected; the caller has checked it for the history. It returns
-// once ctx has ended, a check has failed or a write has failed, and what it did not
-// send stays held.
+// once ctx has ended, a check has failed or a write has failed. The collected items
+// that it did not send stay held; the history items do not.
 func (h *hub) sendItems(ctx context.Context, s *stream, history []streamItem) {
 	for _, item := range history {
 		if ctx.Err() != nil || s.broken {

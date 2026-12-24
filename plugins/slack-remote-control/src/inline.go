@@ -119,8 +119,9 @@ func escapeLength(text string) int {
 	return 1
 }
 
-// runLength returns how many times text starts with a character.
-func runLength(text, char string) int { return len(text) - len(strings.TrimLeft(text, char)) }
+// runLength returns the length of the start of text that consists only of characters
+// in chars.
+func runLength(text, chars string) int { return len(text) - len(strings.TrimLeft(text, chars)) }
 
 // codeEnd returns the end of the code span whose content starts at from, after a
 // run of so many backticks, or 0 when no equal run ends it.
