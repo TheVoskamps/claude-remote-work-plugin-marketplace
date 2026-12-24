@@ -43,11 +43,13 @@ var errPaused = errors.New("slack is stopped for this session until its channel 
 // its kind keeps the same cause.
 const (
 	configFailure = "config"
+	callFailure   = "call"
 	postFailure   = "post"
 	updateFailure = "update"
 	streamFailure = "stream"
 	eventFailure  = "event"
-	stateFailure  = "state"
+	recallFailure = "recall"
+	saveFailure   = "save"
 )
 
 // conversation holds a session's conversation in its Slack thread. While the
@@ -83,7 +85,8 @@ type currentSession struct {
 	stream   *threadStream // set by listen, cleared by stopListening
 	held     []personReply
 
-	// Each is the ts of a message, and empty until the session has a thread.
+	// Each is a time as in the ts of a message, though no message need have it, and
+	// is empty until the session has a thread.
 	seen    string // listen subscribes to the replies after it
 	settled string // settle only ever raises it
 
@@ -218,9 +221,10 @@ var errNoSession = errors.New("the call names no session")
 func (c *conversation) begin(call hookCall) {
 	c.cwd = call.CWD
 	if call.SessionID == "" {
-		_ = c.note(stateFailure, errNoSession)
+		_ = c.note(callFailure, errNoSession)
 		return
 	}
+	_ = c.note(callFailure, nil)
 	if call.SessionID == c.id {
 		return
 	}
@@ -228,7 +232,7 @@ func (c *conversation) begin(call hookCall) {
 		c.id = call.SessionID
 		return
 	}
-	_ = c.note(postFailure, c.end(c.ctx))
+	_ = c.end(c.ctx) // note has seen to a failure.
 	c.currentSession = currentSession{id: call.SessionID, cwd: call.CWD}
 }
 
@@ -242,6 +246,7 @@ func (c *conversation) end(ctx context.Context) error {
 	var err error
 	if c.pause == nil && c.greeting == "" {
 		_, err = c.send(ctx, about(*c.route, opEnd, c.state.ThreadTS, endedText))
+		_ = c.note(postFailure, err)
 	}
 	c.stopListening()
 	c.state.Ended = endedClean
@@ -261,7 +266,7 @@ func (c *conversation) prepare() error {
 		}
 		return errNoSession
 	}
-	if err := c.note(stateFailure, c.recall()); err != nil {
+	if err := c.note(recallFailure, c.recall()); err != nil {
 		return err
 	}
 	switch {
@@ -443,7 +448,7 @@ func (c *conversation) save() error {
 	if c.id == "" || c.state.ThreadTS == "" && c.state.Relay == "" {
 		return nil
 	}
-	return c.note(stateFailure, saveSessionState(c.id, c.state))
+	return c.note(saveFailure, saveSessionState(c.id, c.state))
 }
 
 // say posts a message in the session's thread.

@@ -915,6 +915,64 @@ func TestSlackFailuresReachThePerson(t *testing.T) {
 	}
 }
 
+func TestFailedStateWriteIsToldOnce(t *testing.T) {
+	t.Parallel()
+	w := conversing(t)
+	c := w.remote("C1")
+	silent(t, c.sync("s1", ""))
+	dir := filepath.Join(w.state, sessionsDirName, "s1")
+	permit := func(mode os.FileMode) {
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { permit(0o700) })
+	const failure = "writing the session's state"
+
+	// Each new name has the file written.
+	permit(0o500)
+	if line := c.sync("s1", "a"); !strings.Contains(line, failure) || strings.Contains(line, "\n") {
+		t.Errorf("the person reads %q", line)
+	}
+	silent(t, c.sync("s1", "b"))
+	silent(t, c.post("s1", "text", "[]"))
+	if line := c.sync("", "c"); !strings.Contains(line, errNoSession.Error()) || strings.Contains(line, failure) {
+		t.Errorf("the person reads %q", line)
+	}
+	silent(t, c.sync("", "d"))
+	silent(t, c.sync("s1", "e"))
+
+	permit(0o700)
+	silent(t, c.sync("s1", "f"))
+	says(t, w.stateOf("s1"), "name: f")
+	permit(0o500)
+	says(t, c.sync("s1", "g"), failure)
+
+	// The end of the session writes the file too.
+	w.slack.setAnswer(func(call slackCall) slackAnswer {
+		if call.method == "chat.postMessage" {
+			return slackAnswer{body: `{"ok":false,"error":"not_in_channel"}`}
+		}
+		return slackAnswer{}
+	})
+	if line := c.sync("s2", ""); !strings.Contains(line, "not_in_channel") || strings.Contains(line, failure) {
+		t.Errorf("the person reads %q", line)
+	}
+}
+
+func TestFailedReplaceNamesNoTemporaryFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.MkdirAll(filepath.Join(path, "full"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{path, filepath.Join(path, "none", "file")} {
+		first, second := replaceFile(target, nil, 0o600), replaceFile(target, nil, 0o600)
+		if first == nil || second == nil || first.Error() != second.Error() || !strings.Contains(first.Error(), target+":") {
+			t.Errorf("replacing %s fails with %v, then with %v", target, first, second)
+		}
+	}
+}
+
 func TestDropIsToldOnce(t *testing.T) {
 	t.Parallel()
 	w := conversing(t)
