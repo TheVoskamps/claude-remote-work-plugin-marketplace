@@ -2,14 +2,17 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -206,6 +209,57 @@ func TestSessionProtocol(t *testing.T) {
 	if entries, _ := os.ReadDir(w.state); len(entries) != 0 || len(w.slack.calls) != 0 {
 		t.Errorf("without a tool call the server left %v and called Slack %v", entries, w.slack.calls)
 	}
+}
+
+func TestSignalAfterStdinFails(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	// On a slow machine the signal can miss signalGrace, or overtake the failure.
+	eventually(t, "a server ends well and reports its stdin", func() bool {
+		ours, err := net.Dial("tcp", listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ours.Close()
+		accepted, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		theirs, err := accepted.(*net.TCPConn).File()
+		accepted.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		command := exec.Command(os.Args[0], sessionSubcommand)
+		command.Env, command.Dir = w.environ, w.root
+		command.Stdin, command.Stdout, command.Stderr = theirs, theirs, &stderr
+		err = command.Start()
+		theirs.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// An answer shows that the server handles signals.
+		if _, err := io.WriteString(ours, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"); err != nil {
+			t.Error(err)
+		}
+		if _, err := bufio.NewReader(ours).ReadString('\n'); err != nil {
+			t.Error(err)
+		}
+		// Without a linger, Close resets the connection, which fails the server's read.
+		if err := ours.(*net.TCPConn).SetLinger(0); err != nil {
+			t.Error(err)
+		}
+		ours.Close()
+		time.Sleep(signalGrace / 5)
+		_ = command.Process.Signal(syscall.SIGTERM)
+		return command.Wait() == nil && strings.HasPrefix(stderr.String(), "slack-remote-control: reading stdin: ")
+	})
 }
 
 func TestShippedServerDeclaration(t *testing.T) {

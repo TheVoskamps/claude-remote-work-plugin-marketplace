@@ -141,6 +141,9 @@ func runSession(args []string, stdin io.Reader, stdout io.Writer) error {
 	case err := <-ended:
 		select {
 		case <-signals:
+			if err != nil {
+				_, _ = fmt.Fprintf(os.Stderr, "%s: %s\n", programName, oneLine(err.Error()))
+			}
 		case <-time.After(signalGrace):
 			return err
 		}
