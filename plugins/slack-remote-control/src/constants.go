@@ -105,6 +105,11 @@ var (
 	// another one to the same thread before it posts the subscriber's `final`.
 	finalWait = 10 * time.Second
 
+	// returnWait is how long the hub keeps the clicks for a thread whose stream it
+	// ended itself. It is longer than maxRetryWait, which a client can wait before it
+	// subscribes again.
+	returnWait = 2 * time.Minute
+
 	// deliveryWait is how long a delivered reply has to start a turn.
 	deliveryWait = 10 * time.Second
 

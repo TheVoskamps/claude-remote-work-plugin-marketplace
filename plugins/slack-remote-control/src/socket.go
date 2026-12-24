@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,10 +18,13 @@ import (
 type opening struct {
 	done    chan struct{}
 	session *session
-	err     error // Slack refused the workspace's tokens
+	err     error         // Slack refused the workspace's tokens
+	closed  chan struct{} // closed once keepConnected has returned; the same for all its openings
 }
 
-func newOpening() *opening { return &opening{done: make(chan struct{})} }
+func newOpening(closed chan struct{}) *opening {
+	return &opening{done: make(chan struct{}), closed: closed}
+}
 
 // session is one Socket Mode connection, from Slack's hello until it drops.
 type session struct {
@@ -70,34 +72,6 @@ func (s *session) deliver(message threadMessage) {
 	}
 }
 
-// deliverInteraction hands the payload of an `interactive` envelope to every
-// subscription to the thread of the message it is about.
-func (s *session) deliverInteraction(envelopeID string, payload json.RawMessage) error {
-	var about struct {
-		Channel struct {
-			ID string `json:"id"`
-		} `json:"channel"`
-		Message struct {
-			ThreadTS string `json:"thread_ts"`
-		} `json:"message"`
-	}
-	if err := json.Unmarshal(payload, &about); err != nil {
-		return err
-	}
-	var line bytes.Buffer
-	if err := json.Compact(&line, payload); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for sub := range s.subscriptions {
-		if sub.channel == about.Channel.ID && sub.threadTS == about.Message.ThreadTS {
-			sub.hold(streamItem{envelopeID: envelopeID, interaction: line.Bytes()})
-		}
-	}
-	return nil
-}
-
 // openSession returns the workspace's open session, waiting for it as long as
 // temporary failures last. It starts connecting when nothing does. Its error is
 // Slack's refusal of the tokens, or ctx's.
@@ -105,7 +79,7 @@ func (h *hub) openSession(ctx context.Context, workspace string, pair tokenPair)
 	h.mu.Lock()
 	next := h.openings[workspace]
 	if next == nil {
-		next = newOpening()
+		next = newOpening(make(chan struct{}))
 		h.openings[workspace] = next
 		go h.keepConnected(workspace, pair, next)
 	}
@@ -122,6 +96,7 @@ func (h *hub) openSession(ctx context.Context, workspace string, pair tokenPair)
 // drains or Slack refuses the tokens. It settles next, the opening in
 // h.openings, and puts a new one there each time the connection drops.
 func (h *hub) keepConnected(workspace string, pair tokenPair, next *opening) {
+	defer close(next.closed)
 	var retry backoff
 	for {
 		var open *session
@@ -142,7 +117,7 @@ func (h *hub) keepConnected(workspace string, pair tokenPair, next *opening) {
 		case open != nil:
 			h.log.Printf("workspace %q: the connection to Slack dropped: %q", workspace, err.Error())
 			// A subscriber that sees the drop must find the new opening.
-			next = newOpening()
+			next = newOpening(next.closed)
 			h.setOpening(workspace, next)
 			open.drop(err)
 		case !temporary(err):
@@ -209,15 +184,6 @@ func (h *hub) runConnection(ctx context.Context, workspace string, pair tokenPai
 		if err := json.Unmarshal(data, &envelope); err != nil {
 			return errors.New("slack sent a message that is not its JSON")
 		}
-		if envelope.EnvelopeID != "" {
-			acknowledgement, err := json.Marshal(map[string]string{"envelope_id": envelope.EnvelopeID})
-			if err != nil {
-				return err
-			}
-			if err := connection.Write(ctx, websocket.MessageText, acknowledgement); err != nil {
-				return err
-			}
-		}
 		switch envelope.Type {
 		case "hello":
 			if open == nil {
@@ -240,11 +206,18 @@ func (h *hub) runConnection(ctx context.Context, workspace string, pair tokenPai
 				open.deliver(payload.Event)
 			}
 		case eventInteractive:
-			if open == nil {
-				continue
-			}
-			if err := open.deliverInteraction(envelope.EnvelopeID, envelope.Payload); err != nil {
+			if err := h.deliverInteraction(workspace, envelope.EnvelopeID, envelope.Payload); err != nil {
 				h.log.Printf("workspace %q: an interaction is not about a message: %q", workspace, err.Error())
+			}
+		}
+		// Slack sends nothing again that was acknowledged, so its subscribers have it by now.
+		if envelope.EnvelopeID != "" {
+			acknowledgement, err := json.Marshal(map[string]string{"envelope_id": envelope.EnvelopeID})
+			if err != nil {
+				return err
+			}
+			if err := connection.Write(ctx, websocket.MessageText, acknowledgement); err != nil {
+				return err
 			}
 		}
 	}

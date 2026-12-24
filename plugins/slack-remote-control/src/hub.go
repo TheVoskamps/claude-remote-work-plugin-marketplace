@@ -54,7 +54,7 @@ type hub struct {
 	finals         map[thread]*waitingFinal
 	suspended      map[thread]bool // the threads that get no other notice that a version is not served
 	draining       bool
-	open           int // open requests and messages the hub itself has still to post
+	open           int // open requests, messages the hub itself has still to post, and waits in finals
 	connections    int
 	idleSince      time.Time
 	idleFor        time.Duration
@@ -347,7 +347,7 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, sent)
 	case opEnd:
-		h.end(request)
+		h.end(request, r.Header.Get(starterHeader))
 		writeJSON(w, http.StatusAccepted, struct{}{})
 	case opRestart:
 		h.restart(w)
@@ -434,8 +434,9 @@ func (h *hub) postRefusal(request *hubRequest, text string) {
 }
 
 // end drops the `final` of a thread's subscribers and has the request's text, if
-// any, posted in the thread. It waits for neither Slack nor the client.
-func (h *hub) end(request *hubRequest) {
+// any, posted in the thread. It waits for neither Slack nor the client, whose
+// starterHeader is starter.
+func (h *hub) end(request *hubRequest, starter string) {
 	h.dropFinals(request.thread())
 	if request.Text == "" {
 		return
@@ -443,7 +444,9 @@ func (h *hub) end(request *hubRequest) {
 	h.enter()
 	go func() {
 		defer h.leave()
-		_, _ = h.post(h.drained, request) // Nobody waits for the outcome.
+		if _, failure := h.post(h.drained, request); failure != nil {
+			h.leaveWithStarter(starter, failure)
+		}
 	}()
 }
 
@@ -528,17 +531,22 @@ func (r *hubRequest) checkApproved() error {
 var errSendAgain = &wireError{codeSendAgain, "the hub is restarting and did not carry out the request; send it again"}
 
 func (h *hub) fail(w http.ResponseWriter, r *http.Request, failure *wireError) {
-	switch failure.Code {
-	case codeProtocolMismatch:
+	if failure.Code == codeProtocolMismatch {
 		w.Header().Set("Upgrade", programName+"/"+version)
-	case codeNoTokens, codeTokensRefused:
-		if h.starter != "" && r.Header.Get(starterHeader) == h.starter {
-			h.mu.Lock()
-			h.leaveWhenAlone = true
-			h.mu.Unlock()
-		}
 	}
+	h.leaveWithStarter(r.Header.Get(starterHeader), failure)
 	writeJSON(w, codeStatus[failure.Code], errorBody{failure})
+}
+
+// leaveWithStarter sets leaveWhenAlone when a request failed for a missing or
+// refused pair and its starterHeader is that of the client that started the hub.
+func (h *hub) leaveWithStarter(starter string, failure *wireError) {
+	if h.starter == "" || starter != h.starter || failure.Code != codeNoTokens && failure.Code != codeTokensRefused {
+		return
+	}
+	h.mu.Lock()
+	h.leaveWhenAlone = true
+	h.mu.Unlock()
 }
 
 // restart answers before the hub drains. It refuses new posts before it

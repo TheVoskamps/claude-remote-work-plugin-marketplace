@@ -232,6 +232,43 @@ func TestMissingPairEndsTheHubOnceNoClientIsConnected(t *testing.T) {
 	eventually(t, "the hub exits", func() bool { return !w.hubRunning() })
 }
 
+func TestFailedEndEndsTheHubItsClientStarted(t *testing.T) {
+	t.Parallel()
+	for name, pair := range map[string]*tokenPair{
+		"missing": nil, "refused": {App: "xapp-good-T1", Bot: "xoxb-bad-T1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			w.routed("T2", goodPair("T2"), "5m", "C2")
+			if pair != nil {
+				w.store("T1", *pair)
+			}
+			w.set(starterEnv, "me")
+			w.startHub()
+			for _, starter := range []string{"another", "me"} {
+				request, _ := http.NewRequest("POST", "http://hub/", strings.NewReader(endBody("over")))
+				request.Header.Set(protocolHeader, version)
+				request.Header.Set(starterHeader, starter)
+				client := &http.Client{Transport: &http.Transport{DialContext: w.dial, DisableKeepAlives: true}}
+				response, err := client.Do(request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				response.Body.Close()
+				if starter == "me" {
+					break
+				}
+				time.Sleep(200 * time.Millisecond)
+				if !w.hubRunning() {
+					t.Fatal("the end of another client ended the hub")
+				}
+			}
+			eventually(t, "the hub exits", func() bool { return !w.hubRunning() })
+		})
+	}
+}
+
 func TestHubWithoutAPairPostsAnEndFirst(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)

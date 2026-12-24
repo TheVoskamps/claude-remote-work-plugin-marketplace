@@ -1,13 +1,20 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"log"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 // inC1 returns the body of a request about C1 as the person approved it.
@@ -213,6 +220,155 @@ func TestDeliveryOutlastsAFailedCheck(t *testing.T) {
 		t.Error("no check failed")
 	}
 }
+
+// holdCheck makes the next check of a channel wait until release is closed.
+func (w *world) holdCheck() (held, release chan struct{}) {
+	held, release = make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	w.slack.setAnswer(func(call slackCall) slackAnswer {
+		if call.method == "conversations.info" && first.CompareAndSwap(false, true) {
+			close(held)
+			<-release
+		}
+		return slackAnswer{}
+	})
+	return held, release
+}
+
+// click has a person click in the thread root, and waits until the hub has
+// acknowledged that.
+func (w *world) click() (envelopeID string) {
+	w.t.Helper()
+	envelope := w.slack.interact("T1", `{"type":"block_actions","channel":{"id":"C1"},"message":{"thread_ts":"`+root+`"}}`)
+	eventually(w.t, "the click is acknowledged", func() bool { return w.slack.acknowledged(envelope) })
+	return envelope
+}
+
+// getsClick checks that the next event is the click of an envelope.
+func (f *follower) getsClick(envelope string) {
+	f.t.Helper()
+	select {
+	case got, open := <-f.events:
+		if !open || got.event != "event: interactive\n" || !strings.HasSuffix(got.id, ":"+envelope+"\n") {
+			f.t.Errorf("the stream has %q, open %t; want the click %s", got, open, envelope)
+		}
+	case <-time.After(patience):
+		f.t.Fatalf("the click %s does not arrive", envelope)
+	}
+}
+
+func TestClickArrivesBeforeItsStreamEnds(t *testing.T) {
+	t.Parallel()
+	for name, end := range map[string]func(*world){
+		"a reconnect": func(w *world) { w.slack.sendAll("T1", `{"type":"disconnect","reason":"refresh_requested"}`) },
+		"a restart":   func(w *world) { w.request(nil, "POST", "/", version, `{"op":"restart"}`) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := listening(t)
+			stream := w.follow("T1", "C1", "").open()
+			old := w.slack.socketsOf("T1")[0]
+			held, release := w.holdCheck()
+			defer close(release)
+			envelope := w.click()
+			<-held
+			end(w)
+			eventually(t, "the connection drops", func() bool { return !slices.Contains(w.slack.socketsOf("T1"), old) })
+			stream.getsClick(envelope)
+			stream.ends()
+		})
+	}
+}
+
+func TestClickReachesTheNextSubscriber(t *testing.T) {
+	t.Parallel()
+	w := listening(t)
+	stream := w.followBody(lastWords).open()
+	old := w.slack.socketsOf("T1")[0]
+	w.slack.sendAll("T1", `{"type":"disconnect","reason":"refresh_requested"}`)
+	stream.ends()
+	eventually(t, "the hub reconnects", func() bool {
+		return slices.ContainsFunc(w.slack.socketsOf("T1"), func(socket *websocket.Conn) bool { return socket != old })
+	})
+	between := w.click()
+	stream = w.followBody(lastWords).open()
+	stream.getsClick(between)
+
+	held, release := w.holdCheck()
+	defer close(release)
+	unsent := w.click()
+	<-held
+	stream.leaves()
+	stream = w.followBody(lastWords).open()
+	// The first click was sent just before its client left.
+	stream.getsClick(between)
+	stream.getsClick(unsent)
+	stream.quiet()
+
+	// After an end the thread's session wants no click.
+	w.request(nil, "POST", "/", version, endBody(""))
+	stream.leaves()
+	w.click()
+	w.followBody(lastWords).open().quiet()
+}
+
+func TestRefusedCheckEndsTheStreamBeforeADrop(t *testing.T) {
+	t.Parallel()
+	slack := newSlackStub(t)
+	var checks atomic.Int32
+	slack.setAnswer(func(call slackCall) slackAnswer {
+		if call.method == "conversations.info" && checks.Add(1) > 1 {
+			return slackAnswer{body: `{"ok":false,"error":"not_in_channel"}`}
+		}
+		return slackAnswer{}
+	})
+	// The hub logs the refusal between the check and what it does next, so the
+	// connection drops there.
+	first, second := newOpening(nil), newOpening(nil)
+	first.session, second.session = newSession(), newSession()
+	close(first.done)
+	close(second.done)
+	var h *hub
+	h = newHub(nil, log.New(writerFunc(func(line []byte) (int, error) {
+		if strings.Contains(string(line), "ended a stream") {
+			h.setOpening("T1", second)
+			first.session.drop(errors.New("the connection broke"))
+		}
+		return len(line), nil
+	}), "", 0))
+	h.slack.baseURL = slack.URL + "/api/"
+	h.tokens = map[string]tokenPair{"T1": goodPair("T1")}
+	h.setOpening("T1", first)
+
+	record := recordOf("C1")
+	request := &hubRequest{Op: opSubscribe, Workspace: "T1", Channel: "C1", Approved: &record, ThreadTS: root}
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	defer cancel()
+	answer := httptest.NewRecorder()
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		if failure := h.subscribe(answer, ctx, request); failure != nil {
+			t.Errorf("the subscribe fails: %v", failure)
+		}
+	}()
+	eventually(t, "the hub has the subscription", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return len(h.subscriptions) == 1
+	})
+	if err := h.deliverInteraction("T1", "e1", []byte(`{"channel":{"id":"C1"},"message":{"thread_ts":"`+root+`"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	<-ended
+	if got := answer.Body.String(); ctx.Err() != nil || got != "" {
+		t.Errorf("after a refused check the stream has %q, %v", got, ctx.Err())
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(data []byte) (int, error) { return f(data) }
 
 func TestServedVersions(t *testing.T) {
 	t.Parallel()

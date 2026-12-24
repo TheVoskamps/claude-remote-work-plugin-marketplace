@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -20,6 +21,15 @@ type streamItem struct {
 	interaction []byte // its payload as JSON on one line; nil for a reply
 }
 
+// readGrace is how long after a click was sent its client can have left without
+// having read it.
+const readGrace = time.Second
+
+type sentClick struct {
+	item streamItem
+	at   time.Time
+}
+
 // subscription collects the live items of one thread for one subscriber.
 type subscription struct {
 	workspace string
@@ -33,14 +43,16 @@ type subscription struct {
 
 	mu      sync.Mutex
 	held    []streamItem
-	open    bool           // the client has its 200 answer and the stream has not ended
-	changed *channelRecord // what the channel had become when end was called
+	sent    []sentClick     // the last interactions sent
+	clicks  map[string]bool // the envelope IDs of the interactions that hold was given
+	open    bool            // the client has its 200 answer and the stream has not ended
+	changed *channelRecord  // what the channel had become when end was called
 }
 
 func newSubscription(request *hubRequest, stop context.CancelFunc) *subscription {
 	sub := &subscription{
 		workspace: request.Workspace, channel: request.Channel, threadTS: request.ThreadTS, approved: *request.Approved,
-		stop: stop, arrived: make(chan struct{}, 1),
+		stop: stop, arrived: make(chan struct{}, 1), clicks: map[string]bool{},
 	}
 	if request.Final != nil {
 		sub.final = request.Final.Text
@@ -49,10 +61,15 @@ func newSubscription(request *hubRequest, stop context.CancelFunc) *subscription
 }
 
 // hold adds an item without waiting for the stream, so that a slow client
-// cannot hold up the Slack connection.
+// cannot hold up the Slack connection. It ignores an interaction it had before.
 func (s *subscription) hold(item streamItem) {
 	s.mu.Lock()
-	s.held = append(s.held, item)
+	if item.interaction == nil || !s.clicks[item.envelopeID] {
+		s.held = append(s.held, item)
+	}
+	if item.interaction != nil {
+		s.clicks[item.envelopeID] = true
+	}
 	s.mu.Unlock()
 	select {
 	case s.arrived <- struct{}{}:
@@ -70,11 +87,35 @@ func (s *subscription) first() (streamItem, bool) {
 	return s.held[0], true
 }
 
-// discardFirst removes the oldest held item.
+// discardFirst removes the oldest held item, which is sent or not wanted.
 func (s *subscription) discardFirst() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.held[0].interaction != nil {
+		s.sent = slices.DeleteFunc(s.sent, func(click sentClick) bool { return time.Since(click.at) >= readGrace })
+		s.sent = append(s.sent, sentClick{s.held[0], time.Now()})
+	}
 	s.held = s.held[1:]
+}
+
+// unreadClicks returns the interactions that the client may not have: those not
+// sent, and, when it left, those sent so shortly before that it can have left them
+// unread. A client passes over a click that it had before.
+func (s *subscription) unreadClicks(left bool) []streamItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var unread []streamItem
+	for _, click := range s.sent {
+		if left && time.Since(click.at) < readGrace {
+			unread = append(unread, click.item)
+		}
+	}
+	for _, item := range s.held {
+		if item.interaction != nil {
+			unread = append(unread, item)
+		}
+	}
+	return unread
 }
 
 // begin marks the stream as open. It returns false when end was called before.
@@ -115,58 +156,87 @@ func (r *hubRequest) thread() thread { return thread{r.Workspace, r.Channel, r.T
 func (s *subscription) thread() thread { return thread{s.workspace, s.channel, s.threadTS} }
 
 // register adds a subscription. A `final` that waits for one to its thread is
-// then not posted.
+// then not posted, and the clicks kept with it go to the subscription.
 func (h *hub) register(sub *subscription) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.subscriptions[sub] = true
-	h.dropFinal(sub.thread())
+	for _, click := range h.dropFinal(sub.thread()) {
+		sub.hold(click)
+	}
 }
 
-// unregister removes a subscription. With gone set, its client disconnected, and
-// its `final` is left to postFinal unless the thread has another subscriber or the
-// hub drains. The caller of unregister is an open request.
-func (h *hub) unregister(sub *subscription, gone bool) {
+// departure is why a subscription ends, and so what its client does next.
+type departure int
+
+const (
+	forGood      departure = iota // a new subscribe would get none of the clicks
+	disconnected                  // the client left, and may be lost
+	endedByHub                    // the client is there, and subscribes again
+)
+
+// unregister removes a subscription. Unless that is for good, the clicks its client
+// may not have go to the thread's other subscribers. When there are none,
+// waitForReturn waits for one. The caller of unregister is an open request.
+func (h *hub) unregister(sub *subscription, why departure) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.subscriptions, sub)
-	if !gone || sub.final == "" || h.draining {
+	if why == forGood || sub.final == "" || h.draining {
 		return
 	}
+	clicks := sub.unreadClicks(why == disconnected)
+	alone := true
 	for other := range h.subscriptions {
 		if other.thread() == sub.thread() {
-			return
+			alone = false
+			for _, click := range clicks {
+				other.hold(click)
+			}
 		}
 	}
-	h.dropFinal(sub.thread())
+	if !alone {
+		return
+	}
+	request := &hubRequest{Op: opEnd, Workspace: sub.workspace, Channel: sub.channel, Approved: &sub.approved, ThreadTS: sub.threadTS}
+	wait := returnWait
+	if why == disconnected {
+		request.Text, wait = sub.final, finalWait
+	}
 	ctx, cancel := context.WithCancel(h.drained)
-	waiting := &waitingFinal{cancel}
+	waiting := &waitingFinal{cancel, clicks}
 	h.finals[sub.thread()] = waiting
 	h.open++
-	go h.postFinal(ctx, waiting, &hubRequest{
-		Op: opEnd, Workspace: sub.workspace, Channel: sub.channel, Approved: &sub.approved, ThreadTS: sub.threadTS, Text: sub.final,
-	})
+	go h.waitForReturn(ctx, waiting, wait, request)
 }
 
-// waitingFinal is a `final` whose thread may still get another subscriber.
-type waitingFinal struct{ cancel context.CancelFunc }
+// waitingFinal is a thread without a subscriber that may still get another one.
+type waitingFinal struct {
+	cancel context.CancelFunc
+	clicks []streamItem // for the next subscriber; guarded by the hub's mu
+}
 
-// dropFinal gives up the `final` that waits for a thread, if any. The caller
-// holds h.mu.
-func (h *hub) dropFinal(of thread) {
-	if waiting := h.finals[of]; waiting != nil {
-		delete(h.finals, of)
-		waiting.cancel()
+// dropFinal ends the wait for a thread's next subscriber, if any, and returns the
+// clicks kept for it. The caller holds h.mu.
+func (h *hub) dropFinal(of thread) []streamItem {
+	waiting := h.finals[of]
+	if waiting == nil {
+		return nil
 	}
+	delete(h.finals, of)
+	waiting.cancel()
+	return waiting.clicks
 }
 
-// postFinal tries to post a `final` after finalWait, unless it is dropped or the
-// hub drains before. Its caller has counted it as an open request.
-func (h *hub) postFinal(ctx context.Context, waiting *waitingFinal, request *hubRequest) {
+// waitForReturn waits for a thread's next subscriber. When there is none in time,
+// it tries to post the request's text, the `final`, if that is not empty. It gives
+// up when the wait is dropped or the hub drains. Its caller has counted it as an
+// open request.
+func (h *hub) waitForReturn(ctx context.Context, waiting *waitingFinal, wait time.Duration, request *hubRequest) {
 	defer h.leave()
 	defer waiting.cancel()
 	select {
-	case <-time.After(finalWait):
+	case <-time.After(wait):
 	case <-ctx.Done():
 		return
 	}
@@ -176,9 +246,44 @@ func (h *hub) postFinal(ctx context.Context, waiting *waitingFinal, request *hub
 		delete(h.finals, request.thread())
 	}
 	h.mu.Unlock()
-	if due {
+	if due && request.Text != "" {
 		_, _ = h.post(h.drained, request) // Nobody waits for the outcome.
 	}
+}
+
+// deliverInteraction hands the payload of an `interactive` envelope to every
+// subscription to the thread of the message it is about, or keeps it for the next
+// one while the hub waits for that. A subscription gets it whether or not its stream
+// is on a Slack connection now, since no history brings it later.
+func (h *hub) deliverInteraction(workspace, envelopeID string, payload json.RawMessage) error {
+	var about struct {
+		Channel struct {
+			ID string `json:"id"`
+		} `json:"channel"`
+		Message struct {
+			ThreadTS string `json:"thread_ts"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(payload, &about); err != nil {
+		return err
+	}
+	var line bytes.Buffer
+	if err := json.Compact(&line, payload); err != nil {
+		return err
+	}
+	of := thread{workspace, about.Channel.ID, about.Message.ThreadTS}
+	click := streamItem{envelopeID: envelopeID, interaction: line.Bytes()}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for sub := range h.subscriptions {
+		if sub.thread() == of {
+			sub.hold(click)
+		}
+	}
+	if waiting := h.finals[of]; waiting != nil {
+		waiting.clicks = append(waiting.clicks, click)
+	}
+	return nil
 }
 
 // dropFinals drops the `final` that waits for a thread, if any, and those of the
@@ -253,6 +358,7 @@ type stream struct {
 	release  func() bool // keeps the end of ended from reaching w; set once answered
 	answered bool        // answer was called
 	broken   bool        // a write failed
+	refused  bool        // a check of the channel failed for good
 	lost     bool        // eventLost was written, and eventReestablished not since
 }
 
@@ -272,8 +378,20 @@ func (h *hub) subscribe(w http.ResponseWriter, client context.Context, request *
 	}()
 	h.register(sub)
 	err := h.feed(ctx, s)
+	var refusal *wireError
+	refused := errors.As(err, &refusal)
+	if h.drained.Err() != nil && !refused && !s.refused {
+		h.sendLastClicks(client, s)
+	}
 	current := sub.finish()
-	h.unregister(sub, current == nil && (client.Err() != nil || s.broken))
+	why := endedByHub
+	switch {
+	case current != nil, refused && (refusal.Code == codeNoTokens || refusal.Code == codeTokensRefused):
+		why = forGood
+	case client.Err() != nil, s.broken:
+		why = disconnected
+	}
+	h.unregister(sub, why)
 	switch {
 	case s.answered && current != nil:
 		// An error holds only text, which always encodes.
@@ -312,13 +430,14 @@ func (h *hub) feed(ctx context.Context, s *stream) error {
 		err = h.feedOver(ctx, open, s)
 		// The stream goes on only when its connection dropped.
 		// A hub that drains drops its connections itself, maybe before ctx ends.
-		if err != nil || ctx.Err() != nil || h.drained.Err() != nil || s.broken || open.dropped.Err() == nil {
+		if err != nil || ctx.Err() != nil || h.drained.Err() != nil || s.broken || s.refused || open.dropped.Err() == nil {
 			return err
 		}
 		if !s.answered {
 			continue
 		}
 		if open.toReconnect() {
+			h.sendClicks(ctx, s)
 			return nil
 		}
 		s.lost = true
@@ -363,14 +482,17 @@ func (h *hub) feedOver(ctx context.Context, open *session, s *stream) error {
 func (s *stream) answer() {
 	s.answered = true
 	// A client that has stopped reading cannot hold up a drain.
-	s.release = context.AfterFunc(s.ended, func() {
-		_ = http.NewResponseController(s.w).SetWriteDeadline(time.Now().Add(flushTimeout))
-	})
+	s.release = context.AfterFunc(s.ended, s.limitWrites)
 	s.w.Header().Set("Content-Type", "text/event-stream")
 	// The write deadline would also bind a next request on this connection.
 	s.w.Header().Set("Connection", "close")
 	s.w.WriteHeader(http.StatusOK)
 	s.flush()
+}
+
+// limitWrites gives the writes from now on flushTimeout together.
+func (s *stream) limitWrites() {
+	_ = http.NewResponseController(s.w).SetWriteDeadline(time.Now().Add(flushTimeout))
 }
 
 func (s *stream) flush() {
@@ -451,7 +573,8 @@ func (h *hub) outlast(ctx context.Context, request *hubRequest, doing string, ca
 // sendItems sends what the stream wants of the history, and then of what the
 // subscription collects. It checks the channel before it sends an item that the
 // subscription collected; the caller has checked it for the history. It returns
-// once ctx has ended, a check has failed or a write has failed.
+// once ctx has ended, a check has failed or a write has failed, and what it did not
+// send stays held.
 func (h *hub) sendItems(ctx context.Context, s *stream, history []streamItem) {
 	for _, item := range history {
 		if ctx.Err() != nil || s.broken {
@@ -473,13 +596,62 @@ func (h *hub) sendItems(ctx context.Context, s *stream, history []streamItem) {
 		}
 		if s.wants(item) {
 			// An item stays held until it is sent, for the next connection.
-			if !h.mayDeliver(ctx, s.request, s.pair) {
+			if !h.mayDeliver(ctx, s) {
 				return
 			}
 			s.send(item)
+			if s.broken {
+				return
+			}
 		}
 		s.sub.discardFirst()
 	}
+}
+
+// sendClicks sends the held interactions to a stream that is about to end, and
+// leaves the replies, which the history brings to the next one. It answers a client
+// that has no answer yet before it sends the first. Those it cannot send stay held.
+func (h *hub) sendClicks(ctx context.Context, s *stream) {
+	for !s.broken {
+		item, exists := s.sub.first()
+		if !exists {
+			return
+		}
+		if item.interaction != nil {
+			if !h.mayDeliver(ctx, s) {
+				return
+			}
+			if !s.answered {
+				if !s.sub.begin() {
+					return
+				}
+				s.answer()
+			}
+			if s.ended.Err() != nil { // The check can have outlasted an earlier limit.
+				s.limitWrites()
+			}
+			s.send(item)
+			if s.broken {
+				return
+			}
+		}
+		s.sub.discardFirst()
+	}
+}
+
+// sendLastClicks sends the held interactions once the hub drains, since the next
+// hub does not have them. It spends at most slackTimeout on the checks, as on a last
+// Slack call.
+func (h *hub) sendLastClicks(client context.Context, s *stream) {
+	h.mu.Lock()
+	next := h.openings[s.sub.workspace]
+	h.mu.Unlock()
+	if next != nil {
+		<-next.closed // Until then a last interaction can arrive.
+	}
+	ctx, cancel := context.WithTimeout(client, slackTimeout)
+	defer cancel()
+	h.sendClicks(ctx, s)
 }
 
 // wants reports whether an item belongs in the stream: every interaction, and
@@ -502,12 +674,17 @@ func (s *stream) send(item streamItem) {
 	s.write(item.reply.TS, eventMessage, item.reply.line)
 }
 
-// mayDeliver checks the channel and outlasts temporary failures. On any other
-// failure, and when ctx has ended, it returns false.
-func (h *hub) mayDeliver(ctx context.Context, request *hubRequest, pair tokenPair) bool {
-	err := h.checkBeforeDelivery(ctx, request, pair)
+// mayDeliver checks the channel of a stream and outlasts temporary failures. On any
+// other failure, which it marks the stream with, and when ctx has ended, it returns
+// false.
+func (h *hub) mayDeliver(ctx context.Context, s *stream) bool {
+	err := h.checkBeforeDelivery(ctx, s.request, s.pair)
+	var refusal *wireError
+	if errors.As(err, &refusal) {
+		s.refused = true
+	}
 	if ctx.Err() == nil && err != nil {
-		h.log.Printf("workspace %q channel %q: ended a stream, since checking the channel failed: %q", request.Workspace, request.Channel, err.Error())
+		h.log.Printf("workspace %q channel %q: ended a stream, since checking the channel failed: %q", s.request.Workspace, s.request.Channel, err.Error())
 	}
 	return ctx.Err() == nil && err == nil
 }
