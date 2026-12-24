@@ -387,8 +387,8 @@ func (c *conversation) openThread() error {
 	return nil
 }
 
-// greet posts the greeting, if there is one still to post. When the session ended
-// during a pause, that ends the pause, and no reply from before is delivered.
+// greet posts the greeting, if there is one still to post. When c.state records a
+// pause, that ends the pause there, and no reply from before is delivered.
 func (c *conversation) greet() error {
 	if c.greeting == "" {
 		return nil
