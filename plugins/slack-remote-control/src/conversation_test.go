@@ -1210,6 +1210,84 @@ func TestNewerHubRefusesAPausedSession(t *testing.T) {
 	w.roots(0)
 }
 
+func TestRefusalIsToldWhateverElseFails(t *testing.T) {
+	t.Parallel()
+	const refusal = "This session runs slack-remote-control 1.2.0, and the hub runs 1.5.0."
+	for name, test := range map[string]struct{ config, id, says string }{
+		"config":     {"[", "s1", configFileName},
+		"no route":   {"routes:\n", "s1", "repo:h/o/C1"},
+		"no session": {"", "", errNoSession.Error()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := conversing(t)
+			w.set(versionEnv, "1.5.0")
+			w.startHub()
+			w.set(versionEnv, "1.2.0")
+			c := w.remote("C1")
+			if text, failed := c.tool(approveTool, nil)(); !failed || !strings.Contains(text, refusal) {
+				t.Errorf("approve_channel returns %q, failed %t", text, failed)
+			}
+			if test.config != "" {
+				w.config(test.config)
+			}
+			says(t, c.post(test.id, "", "[]"), "slack-remote-control: "+refusal, test.says)
+			silent(t, c.sync(test.id, ""))
+			w.roots(0)
+		})
+	}
+}
+
+func TestVerdictIsSettledBeforeTheRewrite(t *testing.T) {
+	t.Parallel()
+	w := conversing(t)
+	c := w.remote("C1")
+	silent(t, c.sync("s1", ""))
+	thread := w.roots(1)[0].posted
+	c.requestPermission("abcde", "Bash", "", "")
+	eventually(t, "the prompt is posted", func() bool { return len(w.inThread(thread)) == 1 })
+	w.followed(1)
+	rewriting, release := make(chan struct{}), make(chan struct{})
+	w.slack.setAnswer(func(call slackCall) slackAnswer {
+		if call.method == "chat.update" {
+			close(rewriting)
+			<-release
+		}
+		return slackAnswer{}
+	})
+	ts := w.answers("C1", thread, "yes abcde")
+	c.verdict("abcde", "allow")
+	<-rewriting
+	says(t, w.stateOf("s1"), `last-reply-ts: "`+ts+`"`)
+	c.signal(syscall.SIGKILL)
+	c.exits(-1)
+	close(release)
+	w.slack.setAnswer(nil)
+	again := w.remote("C1")
+	silent(t, again.post("s1", "", "[]"))
+	w.followed(2)
+	again.none(channelMethod)
+}
+
+func TestClickOutlivesANewSubscribe(t *testing.T) {
+	t.Parallel()
+	w := conversing(t)
+	c := w.remote("C1")
+	silent(t, c.sync("s1", ""))
+	thread := w.roots(1)[0].posted
+	c.requestPermission("abcde", "Bash", "", "")
+	eventually(t, "the prompt is posted", func() bool { return len(w.inThread(thread)) == 1 })
+	w.followed(1)
+	held, release := w.holdCheck()
+	defer close(release)
+	w.clicks("U1", "C1", thread, allowAction, "abcde")
+	<-held
+	// Another approval of the same channel makes the session subscribe again.
+	w.config(strings.ReplaceAll(w.readConfig(), recordOf("C1").At, "1970-01-01T00:00:01Z"))
+	silent(t, c.sync("s1", ""))
+	c.verdict("abcde", "allow")
+}
+
 func TestUnapprovedRoute(t *testing.T) {
 	t.Parallel()
 	w := conversing(t)

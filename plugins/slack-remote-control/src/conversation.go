@@ -98,6 +98,7 @@ type currentSession struct {
 type threadStream struct {
 	stop     context.CancelFunc
 	approved channelRecord
+	replaced bool // listen put another one in its place
 }
 
 // pause is a time in which the session posts nothing.
@@ -256,6 +257,12 @@ func (c *conversation) end(ctx context.Context) error {
 // prepare reads the config again. Without an error, the session then has a thread
 // to post in and is not paused.
 func (c *conversation) prepare() error {
+	// A session that the hub has refused may send nothing that would tell of it.
+	if hub, err := c.server.hub(); err == nil {
+		if refused := hub.refused.Load(); refused != nil {
+			_ = c.note(postFailure, refused)
+		}
+	}
 	if err := c.note(configFailure, c.readRoute()); err != nil {
 		return err
 	}
@@ -278,12 +285,6 @@ func (c *conversation) prepare() error {
 		c.endPause()
 	}
 	if c.pause != nil {
-		// An approval cannot help a session that the hub has refused for its version.
-		if hub, err := c.server.hub(); err == nil {
-			if refused := hub.refused.Load(); refused != nil {
-				return c.note(postFailure, refused)
-			}
-		}
 		return errPaused
 	}
 	return c.openThread()
@@ -629,11 +630,14 @@ func (c *conversation) listen() {
 	if c.stream != nil && c.stream.approved == c.route.record {
 		return
 	}
-	c.stopListening()
 	hub, err := c.server.hub()
 	if c.note(streamFailure, err) != nil {
 		return
 	}
+	if c.stream != nil {
+		c.stream.replaced = true
+	}
+	c.stopListening()
 	ctx, cancel := context.WithCancel(c.ctx)
 	stream := &threadStream{stop: cancel, approved: c.route.record}
 	c.stream = stream
@@ -676,7 +680,12 @@ func (c *conversation) follow(ctx context.Context, hub *hubClient, request hubRe
 			request.After = newestTS(request.After, reply.TS)
 			add(func() { c.receiveReply(reply) })
 		case eventInteractive:
-			add(func() { c.receiveClick(event.data) })
+			// The next stream brings a reply again that this one had, but not a click.
+			c.server.jobs.add(func() {
+				if c.stream == stream || stream.replaced && c.pause == nil {
+					c.receiveClick(event.data)
+				}
+			})
 		case eventLost:
 			add(func() { c.tell(slackLostLine) })
 		case eventReestablished:
@@ -726,8 +735,7 @@ var verdictPattern = regexp.MustCompile(`(?i)^\s*(y|yes|n|no)\s+([a-km-z]{5})\s*
 func (c *conversation) receiveReply(reply personReply) {
 	c.seen = newestTS(c.seen, reply.TS)
 	if verdict := verdictPattern.FindStringSubmatch(reply.Text); verdict != nil {
-		if c.decide(strings.ToLower(verdict[2]), strings.EqualFold(verdict[1][:1], "y"), reply.User) {
-			c.settle(reply.TS)
+		if c.decide(strings.ToLower(verdict[2]), strings.EqualFold(verdict[1][:1], "y"), reply.User, reply.TS) {
 			return
 		}
 	}
@@ -834,14 +842,15 @@ func (c *conversation) receiveClick(payload []byte) {
 	}
 	for _, action := range click.Actions {
 		if action.ActionID == allowAction || action.ActionID == denyAction {
-			c.decide(action.Value, action.ActionID == allowAction, click.User.ID)
+			c.decide(action.Value, action.ActionID == allowAction, click.User.ID, "")
 		}
 	}
 }
 
 // decide hands a verdict on a pending request to Claude Code and shows it in the
-// thread. It returns false when the request is not pending.
-func (c *conversation) decide(id string, allow bool, user string) bool {
+// thread. ts is the time of the reply that gave the verdict, or empty for a click.
+// It returns false when the request is not pending.
+func (c *conversation) decide(id string, allow bool, user, ts string) bool {
 	at := slices.IndexFunc(c.pending, func(request pendingPermission) bool { return request.id == id })
 	if at < 0 {
 		return false
@@ -853,6 +862,10 @@ func (c *conversation) decide(id string, allow bool, user string) bool {
 		behavior, did = "allow", "Allowed"
 	}
 	c.server.notify(permissionMethod, map[string]string{"request_id": id, "behavior": behavior})
+	if ts != "" {
+		// The rewrite can take long, and a session that dies during it would get the reply again.
+		c.settle(ts)
+	}
 	c.rewritePrompt(request, fmt.Sprintf("%s by <@%s>: %s", did, user, request.tool))
 	return true
 }
