@@ -572,8 +572,8 @@ func (c *conversation) startPause(why string) {
 	}()
 }
 
-// dialogFailed tells the person why Slack is stopped, once, when asking for an
-// approval failed.
+// dialogFailed tells the person why Slack is stopped, once, when reading the route
+// or asking for its approval failed.
 func (c *conversation) dialogFailed(of *pause, why string, err error) {
 	if c.pause != of || c.saidWhy {
 		return

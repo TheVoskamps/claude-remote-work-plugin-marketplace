@@ -289,8 +289,8 @@ func (h *hub) deliverInteraction(workspace, envelopeID string, payload json.RawM
 	return nil
 }
 
-// dropFinals drops the `final` that waits for a thread, if any, and those of the
-// thread's present subscribers.
+// dropFinals drops the `final` that waits for a thread, if any, with the clicks kept
+// for the next subscriber, and the `final` of each present one.
 func (h *hub) dropFinals(of thread) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
