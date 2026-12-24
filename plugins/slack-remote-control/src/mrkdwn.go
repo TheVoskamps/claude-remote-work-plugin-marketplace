@@ -2,6 +2,7 @@ package main
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -12,6 +13,11 @@ const (
 	// Slack allows 3000 characters in the text of a section.
 	maxDescriptionLength = 2500
 	maxPreviewLength     = 2500
+
+	// tabStop is the distance between the columns that a tab in Markdown goes to.
+	tabStop = 4
+	// maxIndent is the most columns by which the start of a block can be indented.
+	maxIndent = 3
 )
 
 var (
@@ -24,196 +30,344 @@ var (
 	// block or start and end a link or a mention.
 	plainPreview = strings.NewReplacer("`", "ˋ", "<", "‹", ">", "›").Replace
 
-	// In a list a fence can be indented by any width.
-	fencePattern = regexp.MustCompile("^[ \t]*(`{3,}|~{3,})(.*)$")
-	// Lists and quotes can hold each other, so a line can have several markers.
-	markersPattern = regexp.MustCompile(`^(?:[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+|[ \t]*>[ \t]?)*`)
-	quotePattern   = regexp.MustCompile(`^[ \t]*>[ \t]?`)
-	headingPattern = regexp.MustCompile(`^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$`)
-	bulletPattern  = regexp.MustCompile(`^([ \t]*)[-*]([ \t]+)`)
-	linkPattern    = regexp.MustCompile(`^\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(((?:[^\s()]|\([^\s()]*\))+)(?:\s+"[^"]*")?\)`)
+	// Each matches the rest of a line behind its indentation.
+	fencePattern     = regexp.MustCompile("^(`{3,}|~{3,})(.*)$")
+	headingPattern   = regexp.MustCompile(`^#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$`)
+	underlinePattern = regexp.MustCompile(`^(?:=+|-+)[ \t]*$`)
+	breakPattern     = regexp.MustCompile(`^(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$`)
+	itemPattern      = regexp.MustCompile(`^(?:[-+*]|([0-9]{1,9})[.)])(?:[ \t]|$)`)
+	delimiterPattern = regexp.MustCompile(`^\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$`)
 )
 
-// toMrkdwn converts GitHub-flavoured Markdown to Slack's mrkdwn, line by line. It
-// converts nothing of a fenced code block but the list markers before its start and
-// the quote markers of its lines.
+// toMrkdwn converts GitHub-flavoured Markdown to Slack's mrkdwn. A fenced code
+// block and a code span stay as written, but for the quote markers of their lines.
 func toMrkdwn(markdown string) string {
-	lines := strings.Split(markdown, "\n")
-	fence := ""
-	quotes := 0 // how many quotes the fenced code block is in
-	for i, line := range lines {
-		line = strings.TrimSuffix(line, "\r")
-		if fence != "" {
-			if markers, quoted := quoteMarkers(line, quotes); quoted {
-				// A fence ends with at least as many of the same characters alone.
-				match := fencePattern.FindStringSubmatch(line[len(markers):])
-				if match != nil && strings.HasPrefix(match[1], fence) && strings.TrimSpace(match[2]) == "" {
-					fence = ""
-				}
-				lines[i] = escapeMrkdwn(markers) + lines[i][len(markers):]
-				continue
-			}
-			fence = "" // The end of a quote ends the code block in it.
-		}
-		markers := markersPattern.FindString(line)
-		match := fencePattern.FindStringSubmatch(line[len(markers):])
-		if match != nil && (match[1][0] == '~' || !strings.Contains(match[2], "`")) {
-			fence, quotes = match[1], strings.Count(markers, ">")
-			lines[i] = lineToMrkdwn(markers) + lines[i][len(markers):]
-		} else {
-			lines[i] = lineToMrkdwn(line)
-		}
+	var c converter
+	for _, line := range strings.Split(markdown, "\n") {
+		c.add(line)
 	}
-	return strings.Join(lines, "\n")
+	c.endParagraph(false)
+	return strings.Join(c.converted, "\n")
 }
 
-// quoteMarkers returns the first markers of quotes that line starts with, as many
-// as count, or false when it starts with fewer.
-func quoteMarkers(line string, count int) (string, bool) {
-	length := 0
-	for range count {
-		marker := quotePattern.FindString(line[length:])
-		if marker == "" {
-			return "", false
-		}
-		length += len(marker)
-	}
-	return line[:length], true
+// converter converts Markdown line by line, and holds a paragraph until its end,
+// since a code span, a link and a bold text can each go on over its lines.
+type converter struct {
+	converted  []string
+	containers []container     // the quotes and list items that are open, outermost first
+	fence      string          // the characters that opened the fenced code block; empty outside one
+	paragraph  []paragraphLine // empty outside one
+	table      bool            // the paragraph is a table, whose cells are texts of their own
 }
 
-func lineToMrkdwn(line string) string {
-	if heading := headingPattern.FindStringSubmatch(line); heading != nil && heading[1] != "" {
-		return "*" + inlineToMrkdwn(heading[1], true) + "*"
-	}
-	if bullet := bulletPattern.FindStringSubmatch(line); bullet != nil {
-		return bullet[1] + "•" + bullet[2] + inlineToMrkdwn(line[len(bullet[0]):], false)
-	}
-	return inlineToMrkdwn(line, false)
+// container is a quote, or a list item, whose content is indented by width.
+type container struct {
+	quote bool
+	width int
 }
 
-// inlineToMrkdwn converts the text of one line. In a text that is bold as a
-// whole, bold parts lose their marks, since mrkdwn does not nest them.
-func inlineToMrkdwn(text string, bold bool) string {
-	var converted strings.Builder
-	for text != "" {
-		if code := codeSpan(text); code != "" {
-			converted.WriteString(code)
-			text = text[len(code):]
-			continue
+type paragraphLine struct {
+	prefix string // converted
+	text   string
+	end    string // a carriage return, or empty
+}
+
+// cursor is a place in a line, with the column that a tab counts towards.
+type cursor struct {
+	line   string
+	at     int
+	column int
+	spare  int // columns of the tab before at that count as still ahead
+}
+
+func (c *cursor) rest() string { return c.line[c.at:] }
+
+func (c *cursor) isBlank() bool { return strings.TrimLeft(c.rest(), " \t") == "" }
+
+// indent returns how many columns of white space are ahead.
+func (c *cursor) indent() int {
+	ahead := *c
+	for ahead.at < len(ahead.line) && strings.IndexByte(" \t", ahead.line[ahead.at]) >= 0 {
+		ahead.pass()
+	}
+	return c.spare + ahead.column - c.column
+}
+
+// pass moves behind the next character.
+func (c *cursor) pass() {
+	if c.line[c.at] == '\t' {
+		c.column += tabStop - c.column%tabStop
+	} else {
+		c.column++
+	}
+	c.at++
+}
+
+// skip moves over white space of that many columns, or to its end.
+func (c *cursor) skip(columns int) {
+	for {
+		used := min(columns, c.spare)
+		c.spare, columns = c.spare-used, columns-used
+		if columns == 0 || c.at == len(c.line) || strings.IndexByte(" \t", c.line[c.at]) < 0 {
+			return
 		}
-		if link := linkParts(text); link != nil {
-			label := escapeMrkdwn(withoutBoldMarks(link[1]))
-			converted.WriteString("<" + escapeMrkdwn(link[2]) + "|" + label + ">")
-			text = text[len(link[0]):]
-			continue
-		}
-		if strong := boldText(text); strong != "" {
-			inner := inlineToMrkdwn(strong, true)
-			if !bold {
-				inner = "*" + inner + "*"
-			}
-			converted.WriteString(inner)
-			text = text[len("**"+strong+"**"):]
-			continue
-		}
-		// Every construct starts with one of these characters.
-		plain := 1 + strings.IndexAny(text[1:], "`[*")
+		before := c.column
+		c.pass()
+		c.spare = c.column - before
+	}
+}
+
+// skipQuote moves behind the marker of a quote, if one is next.
+func (c *cursor) skipQuote() bool {
+	after := *c
+	if after.indent() > maxIndent {
+		return false
+	}
+	after.skip(maxIndent)
+	if !strings.HasPrefix(after.rest(), ">") {
+		return false
+	}
+	after.pass()
+	after.skip(1)
+	*c = after
+	return true
+}
+
+// enter moves over what the open containers have on a line, and returns how many
+// of them the line is in.
+func (c *converter) enter(at *cursor) int {
+	for n, in := range c.containers {
 		switch {
-		case text[0] == '`':
-			plain = len(text) - len(strings.TrimLeft(text, "`"))
-		case plain == 0:
-			plain = len(text)
+		case in.quote:
+			if !at.skipQuote() {
+				return n
+			}
+		case at.isBlank():
+		case at.indent() < in.width:
+			return n
+		default:
+			at.skip(in.width)
 		}
-		converted.WriteString(escapeMrkdwn(text[:plain]))
-		text = text[plain:]
 	}
-	return converted.String()
+	return len(c.containers)
 }
 
-// linkParts returns the link that text starts with, its label and its URL, or nil
-// when there is none. A code span that starts in a label and ends after it leaves
-// no link.
-func linkParts(text string) []string {
-	link := linkPattern.FindStringSubmatch(text)
-	if link == nil {
-		return nil
-	}
-	end := 1 + len(link[1])
-	at := 1
-	for at < end {
-		at += stepLength(text[at:])
-	}
-	if at > end {
-		return nil
-	}
-	return link
+// inItem reports whether one of the containers is a list item.
+func inItem(containers []container) bool {
+	return slices.ContainsFunc(containers, func(in container) bool { return !in.quote })
 }
 
-// withoutBoldMarks returns text without each ** outside its code spans.
-func withoutBoldMarks(text string) string {
-	var plain strings.Builder
-	for text != "" {
-		if rest, marked := strings.CutPrefix(text, "**"); marked {
-			text = rest
+// add takes the next line.
+func (c *converter) add(line string) {
+	text, returned := strings.CutSuffix(line, "\r")
+	at := cursor{line: text}
+	entered := c.enter(&at)
+	if c.fence != "" && entered == len(c.containers) {
+		if c.endsFence(at) {
+			c.fence = ""
+		}
+		c.converted = append(c.converted, escapeMrkdwn(text[:at.at])+line[at.at:])
+		return
+	}
+	c.fence = "" // The end of a container ends the code block in it.
+	prefix := escapeMrkdwn(text[:at.at])
+	continues := entered == len(c.containers) && len(c.paragraph) > 0
+	// leave ends the blocks that the line is not in.
+	leave := func(heading bool) {
+		c.endParagraph(heading)
+		c.containers = c.containers[:entered]
+	}
+
+	for !at.isBlank() {
+		start := at
+		if at.skipQuote() {
+			leave(false)
+			c.containers, entered, continues = append(c.containers, container{quote: true}), entered+1, false
+			prefix += escapeMrkdwn(text[start.at:at.at])
 			continue
 		}
-		length := stepLength(text)
-		plain.WriteString(text[:length])
-		text = text[length:]
+		indent := at.indent()
+		at.skip(indent)
+		rest := at.rest()
+		// Within a list a fence can be indented by any width.
+		if fence := fencePattern.FindStringSubmatch(rest); fence != nil && (fence[1][0] == '~' || !strings.Contains(fence[2], "`")) &&
+			(indent <= maxIndent || !continues && inItem(c.containers[:entered])) {
+			leave(false)
+			c.fence = fence[1]
+			c.converted = append(c.converted, prefix+line[start.at:])
+			return
+		}
+		if indent > maxIndent {
+			at = start
+			break
+		}
+		if continues && !c.table && underlinePattern.MatchString(rest) {
+			leave(true)
+			return
+		}
+		if heading := headingPattern.FindStringSubmatch(rest); heading != nil && heading[1] != "" {
+			leave(false)
+			c.converted = append(c.converted, prefix+boldLines(convertInline(heading[1], true)))
+			return
+		}
+		if breakPattern.MatchString(rest) {
+			leave(false)
+			c.converted = append(c.converted, prefix+text[start.at:])
+			return
+		}
+		marker := itemPattern.FindStringSubmatch(rest)
+		if marker == nil {
+			at = start
+			break
+		}
+		width := len(strings.TrimRight(marker[0], " \t"))
+		content := at
+		for range width {
+			content.pass()
+		}
+		// Neither an empty item nor a number other than 1 ends a paragraph.
+		if continues && (content.isBlank() || marker[1] != "" && marker[1] != "1") {
+			at = start
+			break
+		}
+		space := content.indent()
+		if content.isBlank() || space > tabStop {
+			space = 1
+		}
+		content.skip(space)
+		leave(false)
+		c.containers = append(c.containers, container{width: indent + width + space})
+		entered, continues = entered+1, false
+		bullet := rest[:width]
+		if bullet == "-" || bullet == "*" {
+			bullet = "•"
+		}
+		prefix += text[start.at:at.at] + bullet + text[at.at+width:content.at]
+		at = content
 	}
-	return plain.String()
+
+	switch {
+	case at.isBlank():
+		leave(false)
+		c.converted = append(c.converted, prefix+at.rest())
+		return
+	case len(c.paragraph) == 0 || c.table && !continues:
+		leave(false)
+		if at.indent() > maxIndent { // A line of an indented code block is no part of a paragraph.
+			c.converted = append(c.converted, prefix+convertInline(at.rest(), false))
+			return
+		}
+	case continues && !c.table && c.startsTable(at.rest()):
+		header := len(c.paragraph) - 1
+		row := c.paragraph[header]
+		c.paragraph = c.paragraph[:header]
+		c.endParagraph(false)
+		c.paragraph, c.table = []paragraphLine{row}, true
+	}
+	end := ""
+	if returned {
+		end = "\r"
+	}
+	// A line that lacks the markers of the paragraph's containers goes on with it.
+	c.paragraph = append(c.paragraph, paragraphLine{prefix, at.rest(), end})
 }
 
-// stepLength returns the length of what a search for code spans passes over at the
-// start of text: a code span, all backticks there that start none, or one byte.
-func stepLength(text string) int {
-	if code := codeSpan(text); code != "" {
-		return len(code)
+// endsFence reports whether the rest of a line ends the fenced code block: at
+// least as many of the characters that opened it, alone.
+func (c *converter) endsFence(at cursor) bool {
+	if at.indent() > maxIndent && !inItem(c.containers) {
+		return false
 	}
-	return max(1, len(text)-len(strings.TrimLeft(text, "`")))
+	fence := fencePattern.FindStringSubmatch(strings.TrimLeft(at.rest(), " \t"))
+	return fence != nil && strings.HasPrefix(fence[1], c.fence) && strings.TrimSpace(fence[2]) == ""
 }
 
-// boldText returns the bold text between the ** that text starts with and the **
-// that ends it, or an empty text when there is none.
-func boldText(text string) string {
-	if !strings.HasPrefix(text, "**") || len(text) == 2 || strings.ContainsRune(" \t*", rune(text[2])) {
-		return ""
+// startsTable reports whether a line makes the paragraph's last line the header of
+// a table.
+func (c *converter) startsTable(line string) bool {
+	line = strings.TrimLeft(line, " \t")
+	return strings.ContainsAny(line, "|:") && delimiterPattern.MatchString(line) &&
+		len(tableCells(line)) == len(tableCells(c.paragraph[len(c.paragraph)-1].text))
+}
+
+// endParagraph converts the paragraph, if there is one, as a heading or as plain
+// text.
+func (c *converter) endParagraph(heading bool) {
+	lines := c.paragraph
+	if len(lines) == 0 {
+		return
 	}
-	for at := 2; at < len(text); {
-		switch code := codeSpan(text[at:]); {
-		case code != "":
-			at += len(code)
-		case text[at] == '`':
-			at += len(text[at:]) - len(strings.TrimLeft(text[at:], "`"))
-		case strings.HasPrefix(text[at:], "**") && text[at-1] != ' ' && text[at-1] != '\t':
-			return text[2:at]
+	if c.table {
+		for _, row := range lines {
+			var cells []string
+			for _, cell := range splitCells(row.text) {
+				cells = append(cells, convertInline(cell, false))
+			}
+			c.converted = append(c.converted, row.prefix+strings.Join(cells, "|"))
+		}
+	} else {
+		texts := make([]string, len(lines))
+		for i, line := range lines {
+			texts[i] = line.text
+		}
+		text := convertInline(strings.Join(texts, "\n"), heading)
+		if heading {
+			text = boldLines(text)
+		}
+		c.converted = append(c.converted, withPrefixes(text, lines))
+	}
+	c.paragraph, c.table = nil, false
+}
+
+// withPrefixes puts the prefix of each line of a paragraph into its converted text.
+func withPrefixes(text string, lines []paragraphLine) string {
+	var whole strings.Builder
+	whole.WriteString(lines[0].prefix)
+	line := 0
+	for _, char := range text {
+		switch string(char) {
+		case "\n":
+			line++
+			whole.WriteString("\n" + lines[line].prefix)
+		case codeBreak:
+			line++
+			whole.WriteString(lines[line-1].end + "\n" + lines[line].prefix)
+		case joinedBreak:
+			line++
 		default:
-			at++
+			whole.WriteRune(char)
 		}
 	}
-	return ""
+	return whole.String()
 }
 
-// codeSpan returns the code span that text starts with, its backticks included,
-// or an empty text.
-func codeSpan(text string) string {
-	ticks := len(text) - len(strings.TrimLeft(text, "`"))
-	if ticks == 0 {
-		return ""
-	}
-	for at := ticks; at < len(text); {
-		start := strings.IndexByte(text[at:], '`')
-		if start < 0 {
-			return ""
-		}
-		at += start
-		run := len(text[at:]) - len(strings.TrimLeft(text[at:], "`"))
-		at += run
-		if run == ticks {
-			return text[:at]
+// splitCells splits a table's row at each | that no backslash escapes.
+func splitCells(row string) []string {
+	var cells []string
+	start := 0
+	for at := 0; at < len(row); at++ {
+		switch row[at] {
+		case '\\':
+			at++
+		case '|':
+			cells = append(cells, row[start:at])
+			start = at + 1
 		}
 	}
-	return ""
+	return append(cells, row[start:])
+}
+
+// tableCells returns the cells of a table's row without what is outside a | at its
+// start and one at its end.
+func tableCells(row string) []string {
+	cells := splitCells(strings.TrimSpace(row))
+	if len(cells) > 1 && cells[0] == "" {
+		cells = cells[1:]
+	}
+	if len(cells) > 1 && cells[len(cells)-1] == "" {
+		cells = cells[:len(cells)-1]
+	}
+	return cells
 }
 
 // splitMessage splits a text into messages of at most maxMessageLength
