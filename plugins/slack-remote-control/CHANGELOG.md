@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.4.0
+
+- Added: a session's conversation and permission prompts now run in a
+  Slack thread. A session started with `SLACK_REMOTE_CONTROL=1` gets a
+  thread of its own in its repository's channel, which carries what
+  Claude ends each turn with, people's replies as input to the session,
+  and tool-use permission prompts.
+- Added: a permission prompt in the thread has an Allow and a Deny
+  button, and also takes a `yes <id>` or `no <id>` reply. Any human in
+  the channel can answer it.
+- Added: the relay levels `turns` and `decisions`, set with the key
+  `relay` in `config.yml`, at the top level or in a route, and for one
+  session with the `/slack-remote-control:slack-relay` skill. The key
+  `decision-patterns` says which turns hold a decision.
+- Added: the key `thread-prefix` in `config.yml`, a text put before the
+  name of every session thread.
+- Added: a session whose channel changed opens the approval dialog by
+  itself, and drops the turns and replies from the pause.
+- Added: the thread shows when a session ended, when contact with it
+  was lost, and when it resumed. A resumed session continues in its
+  thread, from the state in `sessions/<session ID>/session.yml`.
+- Added: the hub serves sessions and commands of older plugin versions
+  within the bound the key `older-clients` sets in `config.yml`, and
+  gives way to one of a newer version, which it records in the file
+  `min-hub-version`.
+- Added: the app manifest turns interactivity on, which the buttons
+  need. An app created before this version gets it under
+  **App Manifest**.
+- Changed: a wait for replies stays open when the hub's connection to
+  Slack drops, unless Slack asked for the new connection.
+
 ## 0.3.0
 
 - Changed: a route works only once a person has approved its channel in

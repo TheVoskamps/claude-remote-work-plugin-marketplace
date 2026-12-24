@@ -8,7 +8,7 @@ while away from its terminal.
 
 | Plugin | What it does |
 | --- | --- |
-| `slack-remote-control` | Routes a repository or an organization to a Slack channel, posts to that channel and receives the replies in its threads |
+| `slack-remote-control` | Routes a repository or an organization to a Slack channel, and holds a session's conversation and permission prompts in a thread of that channel |
 
 ## Add this marketplace
 
