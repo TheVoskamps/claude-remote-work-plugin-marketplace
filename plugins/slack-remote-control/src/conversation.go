@@ -369,7 +369,7 @@ func (c *conversation) openThread() error {
 		}
 		c.state.ThreadTS, c.state.Name, c.state.LastReplyTS = posted.TS, name, posted.TS
 		c.seen, c.settled = posted.TS, posted.TS
-		_ = c.save() // note or startPause has seen to a failure.
+		_ = c.save() // note has seen to a failure.
 	}
 	if err := c.greet(); err != nil {
 		return err
@@ -407,7 +407,7 @@ func (c *conversation) greet() error {
 		c.skip(posted.TS, false)
 		return nil
 	}
-	_ = c.save() // note or startPause has seen to a failure.
+	_ = c.save() // note has seen to a failure.
 	return nil
 }
 
@@ -438,7 +438,7 @@ func (c *conversation) rename() {
 	}
 	if c.update(c.state.ThreadTS, c.rootText(name), nil) == nil {
 		c.state.Name = name
-		_ = c.save() // note or startPause has seen to a failure.
+		_ = c.save() // note has seen to a failure.
 	}
 }
 
@@ -789,7 +789,7 @@ func (c *conversation) settle(ts string) {
 	}
 	if last != c.state.LastReplyTS {
 		c.state.LastReplyTS = last
-		_ = c.save() // note or startPause has seen to a failure.
+		_ = c.save() // note has seen to a failure.
 	}
 }
 
