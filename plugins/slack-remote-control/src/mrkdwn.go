@@ -2,7 +2,6 @@ package main
 
 import (
 	"regexp"
-	"slices"
 	"strings"
 )
 
@@ -32,11 +31,30 @@ var (
 
 	// Each matches the rest of a line behind its indentation.
 	fencePattern     = regexp.MustCompile("^(`{3,}|~{3,})(.*)$")
-	headingPattern   = regexp.MustCompile(`^#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$`)
+	headingPattern   = regexp.MustCompile(`^#{1,6}(?:[ \t]+(.*?)(?:[ \t]+#+)?)?[ \t]*$`)
 	underlinePattern = regexp.MustCompile(`^(?:=+|-+)[ \t]*$`)
 	breakPattern     = regexp.MustCompile(`^(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$`)
 	itemPattern      = regexp.MustCompile(`^(?:[-+*]|([0-9]{1,9})[.)])(?:[ \t]|$)`)
 	delimiterPattern = regexp.MustCompile(`^\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$`)
+
+	// htmlBlocks are the kinds of HTML block: what its first line starts with, and
+	// what its last line holds, which can be the first one.
+	htmlBlocks = []struct{ start, end *regexp.Regexp }{
+		{regexp.MustCompile(`(?i)^<(?:script|pre|textarea|style)(?:[ \t>]|$)`), regexp.MustCompile(`(?i)</(?:script|pre|textarea|style)>`)},
+		{regexp.MustCompile(`^<!--`), regexp.MustCompile(`-->`)},
+		{regexp.MustCompile(`^<\?`), regexp.MustCompile(`\?>`)},
+		{regexp.MustCompile(`^<![A-Z]`), regexp.MustCompile(`>`)},
+		{regexp.MustCompile(`(?i)^<!\[CDATA\[`), regexp.MustCompile(`\]\]>`)},
+		{regexp.MustCompile(`(?i)^</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|` +
+			`div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|` +
+			`menuitem|nav|noframes|ol|optgroup|option|p|param|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)` +
+			`(?:[ \t]|/?>|$)`), blankPattern},
+	}
+	// tagPattern matches a line that is one tag. It starts an HTML block too, which a
+	// blank line ends, but not within a paragraph.
+	tagPattern = regexp.MustCompile(`^<(?:[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][\w:.-]*(?:[ \t]*=[ \t]*(?:[^ \t"'=<>` + "`" +
+		`]+|'[^']*'|"[^"]*"))?)*[ \t]*/?|/[A-Za-z][A-Za-z0-9-]*[ \t]*)>[ \t]*$`)
+	blankPattern = regexp.MustCompile(`^[ \t]*$`)
 )
 
 // toMrkdwn converts GitHub-flavoured Markdown to Slack's mrkdwn. A fenced code
@@ -56,7 +74,7 @@ type converter struct {
 	converted  []string
 	containers []container     // the quotes and list items that are open, outermost first
 	fence      string          // the characters that opened the fenced code block; empty outside one
-	fenceMax   int             // the most columns by which the line that ends the block can be indented
+	html       *regexp.Regexp  // what the line that ends the HTML block holds; nil outside one
 	paragraph  []paragraphLine // empty outside one
 	table      bool            // the paragraph is a table, whose cells are texts of their own
 }
@@ -65,6 +83,7 @@ type converter struct {
 type container struct {
 	quote bool
 	width int
+	empty bool // the item has only its marker so far, so a blank line ends it
 }
 
 type paragraphLine struct {
@@ -144,6 +163,9 @@ func (c *converter) enter(at *cursor) int {
 				return n
 			}
 		case at.isBlank():
+			if in.empty {
+				return n
+			}
 		case at.indent() < in.width:
 			return n
 		default:
@@ -153,25 +175,30 @@ func (c *converter) enter(at *cursor) int {
 	return len(c.containers)
 }
 
-// inItem reports whether one of the containers is a list item.
-func inItem(containers []container) bool {
-	return slices.ContainsFunc(containers, func(in container) bool { return !in.quote })
-}
-
 // add takes the next line.
 func (c *converter) add(line string) {
 	text, returned := strings.CutSuffix(line, "\r")
 	at := cursor{line: text}
 	entered := c.enter(&at)
-	if c.fence != "" && entered == len(c.containers) {
+	prefix := escapeMrkdwn(text[:at.at])
+	switch {
+	case entered < len(c.containers):
+		c.fence, c.html = "", nil // The end of a container ends the block in it.
+	case c.fence != "":
 		if c.endsFence(at) {
 			c.fence = ""
 		}
-		c.converted = append(c.converted, escapeMrkdwn(text[:at.at])+line[at.at:])
+		c.converted = append(c.converted, prefix+line[at.at:])
+		return
+	case c.html != nil:
+		c.addHTML(prefix, at.rest(), c.html)
 		return
 	}
-	c.fence = "" // The end of a container ends the code block in it.
-	prefix := escapeMrkdwn(text[:at.at])
+	if !at.isBlank() {
+		for i := range entered {
+			c.containers[i].empty = false
+		}
+	}
 	continues := entered == len(c.containers) && len(c.paragraph) > 0
 	// leave ends the blocks that the line is not in.
 	leave := func(heading bool) {
@@ -188,30 +215,34 @@ func (c *converter) add(line string) {
 			continue
 		}
 		indent := at.indent()
+		if indent > maxIndent {
+			break
+		}
 		at.skip(indent)
 		rest := at.rest()
-		// Within a list a fence can be indented by any width, unless a paragraph goes on.
-		if fence := fencePattern.FindStringSubmatch(rest); fence != nil && (fence[1][0] == '~' || !strings.Contains(fence[2], "`")) &&
-			(indent <= maxIndent || !continues && inItem(c.containers[:entered])) {
+		inParagraph := continues && !c.table
+		if fence := fencePattern.FindStringSubmatch(rest); fence != nil && (fence[1][0] == '~' || !strings.Contains(fence[2], "`")) {
 			leave(false)
-			c.fence, c.fenceMax = fence[1], maxIndent
-			if indent > maxIndent {
-				c.fenceMax += indent
-			}
+			c.fence = fence[1]
 			c.converted = append(c.converted, prefix+line[start.at:])
 			return
 		}
-		if indent > maxIndent {
-			at = start
-			break
+		if end := htmlEnd(rest, inParagraph); end != nil {
+			leave(false)
+			c.addHTML(prefix, text[start.at:], end)
+			return
 		}
-		if continues && !c.table && underlinePattern.MatchString(rest) {
+		if inParagraph && underlinePattern.MatchString(rest) {
 			leave(true)
 			return
 		}
-		if heading := headingPattern.FindStringSubmatch(rest); heading != nil && heading[1] != "" {
+		if heading := headingPattern.FindStringSubmatch(rest); heading != nil {
 			leave(false)
-			c.converted = append(c.converted, prefix+boldLines(convertInline(heading[1], true)))
+			if heading[1] == "" {
+				c.converted = append(c.converted, prefix+text[start.at:])
+			} else {
+				c.converted = append(c.converted, prefix+boldLines(convertInline(heading[1], true)))
+			}
 			return
 		}
 		if breakPattern.MatchString(rest) {
@@ -230,7 +261,7 @@ func (c *converter) add(line string) {
 			content.pass()
 		}
 		// Neither an empty item nor a number other than 1 ends a paragraph.
-		if continues && (content.isBlank() || marker[1] != "" && marker[1] != "1") {
+		if inParagraph && (content.isBlank() || marker[1] != "" && strings.TrimLeft(marker[1], "0") != "1") {
 			at = start
 			break
 		}
@@ -240,7 +271,7 @@ func (c *converter) add(line string) {
 		}
 		content.skip(space)
 		leave(false)
-		c.containers = append(c.containers, container{width: indent + width + space})
+		c.containers = append(c.containers, container{width: indent + width + space, empty: content.isBlank()})
 		entered, continues = entered+1, false
 		bullet := rest[:width]
 		if bullet == "-" || bullet == "*" {
@@ -255,13 +286,13 @@ func (c *converter) add(line string) {
 		leave(false)
 		c.converted = append(c.converted, prefix+at.rest())
 		return
-	case len(c.paragraph) == 0 || c.table && !continues:
+	case len(c.paragraph) == 0 || c.table && (!continues || at.indent() > maxIndent):
 		leave(false)
 		if at.indent() > maxIndent { // A line of an indented code block is no part of a paragraph.
 			c.converted = append(c.converted, prefix+convertInline(at.rest(), false))
 			return
 		}
-	case continues && !c.table && c.startsTable(at.rest()):
+	case continues && !c.table && at.indent() <= maxIndent && c.startsTable(at.rest()):
 		header := len(c.paragraph) - 1
 		row := c.paragraph[header]
 		c.paragraph = c.paragraph[:header]
@@ -279,11 +310,35 @@ func (c *converter) add(line string) {
 // endsFence reports whether the rest of a line ends the fenced code block: at
 // least as many of the characters that opened it, alone and not indented too far.
 func (c *converter) endsFence(at cursor) bool {
-	if at.indent() > c.fenceMax {
+	if at.indent() > maxIndent {
 		return false
 	}
 	fence := fencePattern.FindStringSubmatch(strings.TrimLeft(at.rest(), " \t"))
-	return fence != nil && strings.HasPrefix(fence[1], c.fence) && strings.TrimSpace(fence[2]) == ""
+	return fence != nil && strings.HasPrefix(fence[1], c.fence) && blankPattern.MatchString(fence[2])
+}
+
+// htmlEnd returns what the last line of the HTML block that a line starts holds, or
+// nil when the line starts none. No fence and no other block starts within such a
+// block.
+func htmlEnd(line string, inParagraph bool) *regexp.Regexp {
+	for _, kind := range htmlBlocks {
+		if kind.start.MatchString(line) {
+			return kind.end
+		}
+	}
+	if !inParagraph && tagPattern.MatchString(line) {
+		return blankPattern
+	}
+	return nil
+}
+
+// addHTML converts a line of an HTML block, which ends with a line that end matches.
+func (c *converter) addHTML(prefix, line string, end *regexp.Regexp) {
+	c.html = end
+	if end.MatchString(line) {
+		c.html = nil
+	}
+	c.converted = append(c.converted, prefix+convertInline(line, false))
 }
 
 // startsTable reports whether a line makes the paragraph's last line the header of

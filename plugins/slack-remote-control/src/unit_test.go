@@ -140,7 +140,7 @@ func TestToMrkdwn(t *testing.T) {
 		"an ` open <tick":                                "an ` open &lt;tick",
 		"```go\n# <a> **b**\n- c\n```\n# d":              "```go\n# <a> **b**\n- c\n```\n*d*",
 		"~~~\n```\n<a>\n~~~\n<b>":                        "~~~\n```\n<a>\n~~~\n&lt;b&gt;",
-		"- x\n\n      ```\n      <a>\n      ```":         "• x\n\n      ```\n      <a>\n      ```",
+		"- x\n\n      ```\n      <a>\n      ```":         "• x\n\n      ```\n      &lt;a&gt;\n      ```",
 		"[**b** `**c**` ` **d**](https://x)":             "<https://x|b `**c**` ` d>",
 		"- ```go\n  <a> **b**\n  ```\n- **c**":           "• ```go\n  <a> **b**\n  ```\n• *c*",
 		"1. - ~~~\n- <a>\n- ~~~\n~~~\n<b>":               "1. • ~~~\n• &lt;a&gt;\n• ~~~\n~~~\n<b>",
@@ -180,15 +180,30 @@ func TestToMrkdwn(t *testing.T) {
 		"> ~~~\n> <a>\n\n> <b>":                          "&gt; ~~~\n&gt; <a>\n\n&gt; &lt;b&gt;",
 		"```\r\n<a>\r\n```\r\n<b>\r":                     "```\r\n<a>\r\n```\r\n&lt;b&gt;",
 		"    ```\n**a**":                                 "    ```\n*a*",
-		"Two **a**\nlines `b`\n===\n<c>\n---":            "*Two a*\n*lines `b`*\n*&lt;c&gt;*",
+		"Two **a**\nlines `b`\n===\nc <d>\n---":          "*Two a*\n*lines `b`*\n*c &lt;d&gt;*",
 		"* * *\n- - -\n---":                              "* * *\n- - -\n---",
 		"a ` | b\n---|---\nc ` | **d**\n\n` **e**":       "a ` | b\n---|---\nc ` | *d*\n\n` *e*",
 		"| `a \\| b` | [c](https://x) |\n|:-:|-|\n**d**": "| `a \\| b` | <https://x|c> |\n|:-:|-|\n*d*",
 
 		// A line of a code block that is indented too far to end it.
 		"1. Change it:\n\n   ```python\n   def f():\n       \"\"\"\n       ```\n       a < b && **c**\n       ```\n       \"\"\"\n   ```\n\nThen **done**.": "1. Change it:\n\n   ```python\n   def f():\n       \"\"\"\n       ```\n       a < b && **c**\n       ```\n       \"\"\"\n   ```\n\nThen *done*.",
-		"- x\n\n      ```\n          ```\n      <a>\n      ```\n- **b**":                                                                                    "• x\n\n      ```\n          ```\n      <a>\n      ```\n• *b*",
+		"- x\n\n     ```\n          ```\n      <a>\n     ```\n- **b**":                                                                                      "• x\n\n     ```\n          ```\n      <a>\n     ```\n• *b*",
 		"  ```\n     ```\n<a>\n  ```\n**b**": "  ```\n     ```\n<a>\n  ```\n*b*",
+		"```\n```\u00a0\n<a>\n```\n**b**":    "```\n```\u00a0\n<a>\n```\n*b*",
+
+		// Lines with a fence that opens no code block.
+		"1. Open a block with:\n\n       ```\n\n   Then **do** it & see [docs](https://x.y) <now>.\n\n   - a bullet": "1. Open a block with:\n\n       ```\n\n   Then *do* it &amp; see <https://x.y|docs> &lt;now&gt;.\n\n   • a bullet",
+		"-     ~~~\n- **a**":                           "•     ~~~\n• *a*",
+		"-\n\n    ~~~\n**a**":                          "•\n\n    ~~~\n*a*",
+		"a | b\n---|---\n    ~~~\n**c**":               "a | b\n---|---\n    ~~~\n*c*",
+		"#\n    ~~~\n**a**":                            "#\n    ~~~\n*a*",
+		"<pre>\n~~~\n\n- <a>\n</pre>\n- **b**":         "&lt;pre&gt;\n~~~\n\n- &lt;a&gt;\n&lt;/pre&gt;\n• *b*",
+		"> <!-- a\n> ~~~\n> -->\n> - **b**":            "&gt; &lt;!-- a\n&gt; ~~~\n&gt; --&gt;\n&gt; • *b*",
+		"<details>\n~~~\n\n~~~\n<a>\n~~~\n**b**":       "&lt;details&gt;\n~~~\n\n~~~\n<a>\n~~~\n*b*",
+		"<x y='z'>\n~~~\n\n**a**\n<x>\n~~~\n<b>\n~~~":  "&lt;x y='z'&gt;\n~~~\n\n*a*\n&lt;x&gt;\n~~~\n<b>\n~~~",
+		"- <div>\n~~~\n<a>\n~~~\n<!-- b -->\n~~~\n<c>": "• &lt;div&gt;\n~~~\n<a>\n~~~\n&lt;!-- b --&gt;\n~~~\n<c>",
+		"a | b\n---|---\n2. ~~~\n   <c>":               "a | b\n---|---\n2. ~~~\n   <c>",
+		"a\n01. ~~~\n    <c>":                          "a\n01. ~~~\n    <c>",
 
 		// Bold texts and links over lines and in each other.
 		"**a\n  b `c\nd` e**":                     "*a*\n  *b `c\nd` e*",
