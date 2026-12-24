@@ -232,6 +232,43 @@ func TestMissingPairEndsTheHubOnceNoClientIsConnected(t *testing.T) {
 	eventually(t, "the hub exits", func() bool { return !w.hubRunning() })
 }
 
+func TestHubWithoutAPairPostsAnEndFirst(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.routed("T9", goodPair("T9"), "5m", "C9")
+	w.store("T1", goodPair("T1"))
+	refusing, refuse, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	w.slack.setAnswer(func(call slackCall) slackAnswer {
+		switch {
+		case call.method == "auth.test" && strings.HasSuffix(call.token, "T9"):
+			close(refusing)
+			<-refuse
+			return slackAnswer{body: `{"ok":false,"error":"account_inactive"}`}
+		case call.method == "conversations.info":
+			<-release
+		}
+		return slackAnswer{}
+	})
+	client := w.start("post", "--repo=h/o/C9", "x")
+	<-refusing
+	if response, body := w.request(nil, "POST", "/", version, endBody("over")); response.StatusCode != 202 {
+		t.Errorf("end answers %s", body)
+	}
+	close(refuse)
+	if status, _, stderr := client.ended(t); status != 1 || !strings.Contains(stderr, "account_inactive") {
+		t.Errorf("post exits %d with %q", status, stderr)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if !w.hubRunning() {
+		t.Error("the hub exited with an end to post")
+	}
+	close(release)
+	if posts := w.notices(1); posts[0].text != "over" {
+		t.Errorf("Slack got %v", posts)
+	}
+	eventually(t, "the hub exits", func() bool { return !w.hubRunning() })
+}
+
 func TestRateLimit(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)

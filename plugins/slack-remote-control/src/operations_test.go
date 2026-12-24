@@ -184,6 +184,36 @@ func TestInteractionsReachTheirThread(t *testing.T) {
 	eventually(t, "it is acknowledged", func() bool { return w.slack.acknowledged(changed) })
 }
 
+func TestDeliveryOutlastsAFailedCheck(t *testing.T) {
+	t.Parallel()
+	w := listening(t)
+	stream := w.follow("T1", "C1", "").open()
+	var failing atomic.Bool
+	w.slack.setAnswer(func(call slackCall) slackAnswer {
+		if call.method == "conversations.info" && failing.CompareAndSwap(true, false) {
+			return slackAnswer{body: `{"ok":false,"error":"internal_error"}`}
+		}
+		return slackAnswer{}
+	})
+	failing.Store(true)
+	envelope := w.slack.interact("T1", `{"type":"block_actions","channel":{"id":"C1"},"message":{"thread_ts":"`+root+`"}}`)
+	select {
+	case got, open := <-stream.events:
+		if !open || got.event != "event: interactive\n" || !strings.HasSuffix(got.id, ":"+envelope+"\n") {
+			t.Errorf("the stream has %q, open %t", got, open)
+		}
+	case <-time.After(patience):
+		t.Fatal("the click does not arrive")
+	}
+	failing.Store(true)
+	w.slack.say("T1", "C1", numbered(1))
+	stream.gets(numbered(1))
+	stream.quiet()
+	if failing.Load() {
+		t.Error("no check failed")
+	}
+}
+
 func TestServedVersions(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {

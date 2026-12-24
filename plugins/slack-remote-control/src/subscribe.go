@@ -340,7 +340,7 @@ func (h *hub) feedOver(ctx context.Context, open *session, s *stream) error {
 	defer open.part(s.sub)
 	history, err := h.threadReplies(ctx, s.request, s.pair)
 	if err == nil {
-		err = h.checkBeforeHistory(ctx, s.request, s.pair)
+		err = h.checkBeforeDelivery(ctx, s.request, s.pair)
 	}
 	// A difference that this check finds ends ctx too.
 	var failure *wireError
@@ -391,8 +391,8 @@ func (s *stream) write(id, event string, data []byte) {
 	s.flush()
 }
 
-// checkBeforeHistory checks the channel. It outlasts temporary failures.
-func (h *hub) checkBeforeHistory(ctx context.Context, request *hubRequest, pair tokenPair) error {
+// checkBeforeDelivery checks the channel. It outlasts temporary failures.
+func (h *hub) checkBeforeDelivery(ctx context.Context, request *hubRequest, pair tokenPair) error {
 	var current channelRecord
 	err := h.outlast(ctx, request, "checking the channel", func() (err error) {
 		current, err = h.slack.channelInfo(ctx, pair.Bot, request.Channel)
@@ -502,17 +502,10 @@ func (s *stream) send(item streamItem) {
 	s.write(item.reply.TS, eventMessage, item.reply.line)
 }
 
-// mayDeliver checks the channel, waiting as long as Slack's rate limit asks. On
-// any other failure, and when ctx has ended, it returns false.
+// mayDeliver checks the channel and outlasts temporary failures. On any other
+// failure, and when ctx has ended, it returns false.
 func (h *hub) mayDeliver(ctx context.Context, request *hubRequest, pair tokenPair) bool {
-	var current channelRecord
-	err := h.waitOutLimits(ctx, request, func() (err error) {
-		current, err = h.slack.channelInfo(ctx, pair.Bot, request.Channel)
-		return err
-	})
-	if err == nil {
-		err = h.compare(request, current)
-	}
+	err := h.checkBeforeDelivery(ctx, request, pair)
 	if ctx.Err() == nil && err != nil {
 		h.log.Printf("workspace %q channel %q: ended a stream, since checking the channel failed: %q", request.Workspace, request.Channel, err.Error())
 	}

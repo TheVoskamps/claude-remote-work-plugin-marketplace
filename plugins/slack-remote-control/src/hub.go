@@ -244,17 +244,18 @@ func (h *hub) isDraining() bool {
 	return h.draining
 }
 
+// leave ends what enter counted.
 func (h *hub) leave() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.open--
-	if h.open > 0 {
-		return
+	if h.open == 0 {
+		h.lastLeft.Broadcast()
+		if !h.draining {
+			h.startIdling(h.idleTimeout)
+		}
 	}
-	h.lastLeft.Broadcast()
-	if !h.draining {
-		h.startIdling(h.idleTimeout)
-	}
+	h.mu.Unlock()
+	h.drainWhenAlone()
 }
 
 // startIdling starts the wait after which a hub with no open request drains.
@@ -276,7 +277,7 @@ func (h *hub) startIdling(wait time.Duration) {
 }
 
 // connectionChanged counts connections, and drains a hub that has no more
-// reason to live once the last one closes.
+// reason to live.
 func (h *hub) connectionChanged(_ net.Conn, state http.ConnState) {
 	h.mu.Lock()
 	switch state {
@@ -285,7 +286,16 @@ func (h *hub) connectionChanged(_ net.Conn, state http.ConnState) {
 	case http.StateClosed:
 		h.connections--
 	}
-	alone := h.leaveWhenAlone && h.connections == 0 && !h.draining
+	h.mu.Unlock()
+	h.drainWhenAlone()
+}
+
+// drainWhenAlone drains a hub whose starting client's pair was missing or
+// refused, once no client is connected and the hub has no message of its own
+// still to post.
+func (h *hub) drainWhenAlone() {
+	h.mu.Lock()
+	alone := h.leaveWhenAlone && h.connections == 0 && h.open == 0 && !h.draining
 	if alone {
 		h.draining = true
 	}
@@ -400,9 +410,13 @@ func (h *hub) postRefusal(request *hubRequest, text string) {
 			if err == nil {
 				err = h.compare(request, current)
 			}
-			if err == nil && h.drained.Err() == nil {
-				_, err = h.slack.sendMessage(context.Background(), pair.Bot, notice)
+			if err != nil {
+				return err
 			}
+			if h.drained.Err() != nil {
+				return errSendAgain
+			}
+			_, err = h.slack.sendMessage(context.Background(), pair.Bot, notice)
 			return err
 		})
 	}

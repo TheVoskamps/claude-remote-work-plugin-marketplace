@@ -197,13 +197,13 @@ func TestFailedChecks(t *testing.T) {
 	t.Parallel()
 	for name, test := range map[string]struct {
 		failure slackAnswer
-		waits   bool // the hub checks again itself
-		code    string
+		waits   time.Duration // before the hub checks again for a stream; 0 when it does not
+		code    string        // of a post; empty when the hub checks again for it
 	}{
-		"refused":     {slackAnswer{body: `{"ok":false,"error":"channel_not_found"}`}, false, codeSlackError},
-		"temporary":   {slackAnswer{body: `{"ok":false,"error":"external_channel_migrating"}`}, false, codeSlackError},
-		"unanswered":  {slackAnswer{status: 500, body: "<html>"}, false, codeSlackUnreachable},
-		"rate limits": {slackAnswer{status: 429, retryAfter: "1"}, true, ""},
+		"refused":     {slackAnswer{body: `{"ok":false,"error":"channel_not_found"}`}, 0, codeSlackError},
+		"temporary":   {slackAnswer{body: `{"ok":false,"error":"external_channel_migrating"}`}, 20 * time.Millisecond, codeSlackError},
+		"unanswered":  {slackAnswer{status: 500, body: "<html>"}, 20 * time.Millisecond, codeSlackUnreachable},
+		"rate limits": {slackAnswer{status: 429, retryAfter: "1"}, time.Second, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -222,9 +222,9 @@ func TestFailedChecks(t *testing.T) {
 			fail(1)
 			started := time.Now()
 			w.slack.say("T1", "C1", numbered(1))
-			if test.waits {
+			if test.waits > 0 {
 				stream.gets(numbered(1))
-				if waited := time.Since(started); waited < time.Second {
+				if waited := time.Since(started); waited < test.waits {
 					t.Errorf("the reply came after %s", waited)
 				}
 			} else {
@@ -233,7 +233,7 @@ func TestFailedChecks(t *testing.T) {
 			}
 			fail(1)
 			response, body := w.request(nil, "POST", "/", version, postBody("T1", "C1", "text"))
-			if test.waits {
+			if test.code == "" {
 				if response.StatusCode != 200 {
 					t.Errorf("a post gets %s", body)
 				}
