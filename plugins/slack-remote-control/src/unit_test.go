@@ -141,6 +141,10 @@ func TestToMrkdwn(t *testing.T) {
 		"```go\n# <a> **b**\n- c\n```\n# d":      "```go\n# <a> **b**\n- c\n```\n*d*",
 		"~~~\n```\n<a>\n~~~\n<b>":                "~~~\n```\n<a>\n~~~\n&lt;b&gt;",
 		"- x\n\n      ```\n      <a>\n      ```": "• x\n\n      ```\n      <a>\n      ```",
+		"[**b** `**c**` ` **d**](https://x)":     "<https://x|b `**c**` ` d>",
+		"- ```go\n  <a> **b**\n  ```\n- **c**":   "• ```go\n  <a> **b**\n  ```\n• *c*",
+		"1. - ~~~\n- <a>\n- ~~~\n~~~\n<b>":       "1. - ~~~\n- <a>\n- ~~~\n~~~\n&lt;b&gt;",
+		"- ```a` <b>":                            "• ```a` &lt;b&gt;",
 		"2 * 3 * 4 ** 5":                         "2 * 3 * 4 ** 5",
 		"":                                       "",
 	} {
@@ -178,7 +182,7 @@ func TestSessionStateFile(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	want := sessionState{
 		SchemaVersion: 1, Workspace: "T1", Channel: "C1", ThreadTS: "1700000000.000100", Name: "a: \"b\"", LastReplyTS: "1700000000.000200",
-		Relay: relayDecisions, Ended: endedClean,
+		Relay: relayDecisions, Paused: true, Ended: endedClean,
 	}
 	if err := saveSessionState("s-1", want); err != nil {
 		t.Fatal(err)
@@ -201,6 +205,9 @@ func TestSessionStateFile(t *testing.T) {
 	data, _ := os.ReadFile(path)
 	for _, malformed := range []string{
 		"", "[", strings.Replace(string(data), "schema-version: 1", "schema-version: 2", 1),
+		strings.Replace(string(data), "schema-version: 1", "schema-version: 1.5", 1),
+		strings.Replace(string(data), "schema-version: 1", "schema-version: 1.0", 1),
+		"schema-version: 1\nworkspace: T1\nchannel: C1\n",
 		strings.Replace(string(data), "thread-ts", "thread", 1), strings.Replace(string(data), relayDecisions, "some", 1),
 	} {
 		if err := os.WriteFile(path, []byte(malformed), 0o600); err != nil {
@@ -240,6 +247,16 @@ func TestCompareTS(t *testing.T) {
 	}
 }
 
+func TestBeforeTS(t *testing.T) {
+	for ts, want := range map[string]string{
+		"1700000000.000100": "1700000000.000099", "1700000000.000000": "1699999999.999999", "10.000001": "10.000000",
+	} {
+		if got := beforeTS(ts); got != want {
+			t.Errorf("before %s is %s; want %s", ts, got, want)
+		}
+	}
+}
+
 func TestConfigErrorsNameTheKey(t *testing.T) {
 	const entry = "routes:\n  repo:h/o/r:\n"
 	for text, want := range map[string]string{
@@ -256,15 +273,16 @@ func TestConfigErrorsNameTheKey(t *testing.T) {
 		entry + "    workspace: T1\n    channel: C1\n    channel-approved: soon":   "channel-approved",
 		"routes:\n  github.com/o/r:\n    workspace: T1\n    channel: C1":           "github.com/o/r",
 		"routes:\n  org:h/o/r:\n    workspace: T1\n    channel: C1":                "org:h/o/r",
-		"routes: []":                     "routes",
-		"older-clients: -1":              "older-clients",
-		"older-clients: 1.5":             "older-clients",
-		"older-clients: all":             "older-clients",
-		"older-clients:":                 "older-clients",
-		"relay: some":                    "relay",
-		"thread-prefix: []":              "thread-prefix",
-		"decision-patterns: x":           "decision-patterns",
-		"decision-patterns: ['a', '(b']": "(b",
+		"routes: []":                             "routes",
+		"older-clients: -1":                      "older-clients",
+		"older-clients: 1.5":                     "older-clients",
+		"older-clients: all":                     "older-clients",
+		"older-clients:":                         "older-clients",
+		"older-clients: 99999999999999999999abc": "older-clients",
+		"relay: some":                            "relay",
+		"thread-prefix: []":                      "thread-prefix",
+		"decision-patterns: x":                   "decision-patterns",
+		"decision-patterns: ['a', '(b']":         "(b",
 		entry + "    workspace: T1\n    channel: C1\n    relay: some":            "relay",
 		entry + "    workspace: T1\n    channel: C1\n    thread-prefix: x":       "thread-prefix",
 		entry + "    workspace: T1\n    channel: C1\n    decision-patterns: [x]": "decision-patterns",

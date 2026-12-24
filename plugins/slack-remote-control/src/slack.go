@@ -248,6 +248,22 @@ func compareTS(a, b string) int {
 	)
 }
 
+// beforeTS returns the message time just before ts.
+func beforeTS(ts string) string {
+	digits := []byte(ts)
+	for at := len(digits) - 1; at >= 0; at-- {
+		if digits[at] == '.' {
+			continue
+		}
+		if digits[at] > '0' {
+			digits[at]--
+			break
+		}
+		digits[at] = '9'
+	}
+	return string(digits)
+}
+
 // threadPage returns one page of a thread, its root message included, and the
 // cursor of the next page, which is empty after the last one.
 func (s *slackClient) threadPage(ctx context.Context, botToken, channel, threadTS, cursor string) ([]threadMessage, string, error) {

@@ -412,6 +412,10 @@ func newWorld(t *testing.T) *world {
 
 func (w *world) set(name, value string) { w.environ = append(w.environ, name+"="+value) }
 
+func (w *world) unset(name string) {
+	w.environ = slices.DeleteFunc(w.environ, func(setting string) bool { return strings.HasPrefix(setting, name+"=") })
+}
+
 // checkout returns a git repository of the name given, with remote as its
 // origin when it is new.
 func (w *world) checkout(name, remote string) string {

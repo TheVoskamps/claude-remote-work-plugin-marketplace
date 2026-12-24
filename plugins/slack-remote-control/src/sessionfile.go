@@ -18,16 +18,30 @@ const (
 	endedClean = "clean"
 )
 
-// sessionState is what a resumed session needs, as session.yml holds it.
+// sessionState is what a resumed session needs, as session.yml holds it. Before
+// the session has a thread, the file exists only to hold Relay.
 type sessionState struct {
-	SchemaVersion int    `yaml:"schema-version"`
-	Workspace     string `yaml:"workspace"`
-	Channel       string `yaml:"channel"`
-	ThreadTS      string `yaml:"thread-ts"`
-	Name          string `yaml:"name"` // the thread name as last posted
-	LastReplyTS   string `yaml:"last-reply-ts"`
-	Relay         string `yaml:"relay,omitempty"` // empty until set_relay sets it
-	Ended         string `yaml:"ended,omitempty"`
+	SchemaVersion schemaVersion `yaml:"schema-version"`
+	Workspace     string        `yaml:"workspace"`
+	Channel       string        `yaml:"channel"`
+	ThreadTS      string        `yaml:"thread-ts,omitempty"`
+	Name          string        `yaml:"name,omitempty"` // the thread name as last posted
+	LastReplyTS   string        `yaml:"last-reply-ts,omitempty"`
+	Relay         string        `yaml:"relay,omitempty"`  // empty until set_relay sets it
+	Paused        bool          `yaml:"paused,omitempty"` // a pause has not ended
+	Ended         string        `yaml:"ended,omitempty"`
+}
+
+// schemaVersion refuses a number with a fraction, which yaml.v3 would cut off
+// for an int.
+type schemaVersion int
+
+// UnmarshalYAML implements yaml.Unmarshaler.
+func (v *schemaVersion) UnmarshalYAML(node *yaml.Node) error {
+	if node.ShortTag() != "!!int" {
+		return fmt.Errorf("`schema-version` is %q, which is not a whole number", node.Value)
+	}
+	return node.Decode((*int)(v))
 }
 
 // sessionIDPattern keeps a session ID from naming another directory.
@@ -57,7 +71,8 @@ func loadSessionState(sessionID string) (sessionState, error) {
 		return sessionState{}, fmt.Errorf("%w: %w", errMalformedSession, err)
 	}
 	if state.SchemaVersion != sessionSchemaVersion || state.Workspace == "" || state.Channel == "" ||
-		state.ThreadTS == "" || state.LastReplyTS == "" || state.Relay != "" && !isRelayLevel(state.Relay) {
+		(state.ThreadTS == "") != (state.LastReplyTS == "") || state.ThreadTS == "" && state.Relay == "" ||
+		state.Relay != "" && !isRelayLevel(state.Relay) {
 		return sessionState{}, errMalformedSession
 	}
 	return state, nil

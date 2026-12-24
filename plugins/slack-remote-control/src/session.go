@@ -350,19 +350,23 @@ func (s *sessionServer) setRelay(id, arguments json.RawMessage) {
 		return
 	}
 	var call struct {
-		Level string `json:"level"`
+		Level json.RawMessage `json:"level"`
 	}
 	if err := json.Unmarshal(arguments, &call); err != nil {
 		s.replyTool(id, "", fmt.Errorf("the arguments of %s are wrong: %w", relayTool, err))
 		return
 	}
-	if !isRelayLevel(call.Level) {
-		s.replyTool(id, "", errRelayLevel(call.Level))
+	var level string
+	if err := json.Unmarshal(call.Level, &level); err != nil || level == "" {
+		level = string(call.Level) // The error names a value that is no string as JSON.
+	}
+	if !isRelayLevel(level) {
+		s.replyTool(id, "", errRelayLevel(level))
 		return
 	}
 	s.jobs.add(func() {
-		err := s.talk.setRelay(call.Level)
-		s.replyTool(id, fmt.Sprintf("The relay level of this session is now %s.", call.Level), err)
+		err := s.talk.setRelay(level)
+		s.replyTool(id, fmt.Sprintf("The relay level of this session is now %s.", level), err)
 	})
 }
 

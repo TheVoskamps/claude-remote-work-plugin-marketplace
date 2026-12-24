@@ -63,7 +63,7 @@ func isMethod(method string) func(map[string]any) bool {
 }
 
 // tool sends a tool call and returns the function that waits for its result.
-func (c *claude) tool(name string, arguments map[string]string) (result func() (text string, failed bool)) {
+func (c *claude) tool(name string, arguments any) (result func() (text string, failed bool)) {
 	c.t.Helper()
 	c.called++
 	id := fmt.Sprintf("tool-%d", c.called)
@@ -305,11 +305,16 @@ func (w *world) killHub() {
 
 func TestDormantSession(t *testing.T) {
 	t.Parallel()
-	for _, value := range []string{"", "0", "true"} {
+	for _, change := range []func(*world){
+		func(w *world) { w.unset(enabledEnv) },
+		func(w *world) { w.set(enabledEnv, "") },
+		func(w *world) { w.set(enabledEnv, "0") },
+		func(w *world) { w.set(enabledEnv, "true") },
+	} {
 		w := newWorld(t)
 		w.config("[")
 		dir := w.checkout("C1", "git@h:o/C1.git")
-		w.set(enabledEnv, value)
+		change(w)
 		c := w.session(dir, dir)
 		c.requestPermission("abcde", "Bash", "", "")
 		silent(t, c.sync("s1", "title"))
@@ -472,6 +477,9 @@ func TestSetRelay(t *testing.T) {
 	if text, failed := level(one, "some"); !failed || !strings.Contains(text, "some") {
 		t.Errorf("a wrong level gives %q, failed %t", text, failed)
 	}
+	if text, failed := one.tool(relayTool, map[string]int{"level": 57})(); !failed || !strings.Contains(text, "57") {
+		t.Errorf("a level that is no string gives %q, failed %t", text, failed)
+	}
 	if text, failed := level(one, relayDecisions); failed || !strings.Contains(text, relayDecisions) {
 		t.Errorf("set_relay returns %q, failed %t", text, failed)
 	}
@@ -496,6 +504,37 @@ func TestSetRelay(t *testing.T) {
 	silent(t, early.post("s3", "chat", "[]"))
 	w.holds(w.roots(3)[2].posted, "Relay: decisions.")
 	says(t, w.stateOf("s3"), "relay: decisions")
+}
+
+func TestSetRelayWithoutAThread(t *testing.T) {
+	t.Parallel()
+	for name, first := range map[string]string{"before the first hook": relayTool, "after the first hook": syncTool} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := conversing(t)
+			approved := w.readConfig()
+			w.config("routes:\n  repo:h/o/C1: {workspace: T1, channel: C1}\n")
+			c := w.remote("C1")
+			if first == syncTool {
+				silent(t, c.sync("s1", ""))
+			}
+			if text, failed := c.tool(relayTool, map[string]string{"level": relayDecisions})(); failed {
+				t.Errorf("set_relay returns %q", text)
+			}
+			silent(t, c.sync("s1", ""))
+			if got := w.stateOf("s1"); got != "schema-version: 1\nworkspace: T1\nchannel: C1\nrelay: decisions\n" {
+				t.Errorf("session.yml is %s", got)
+			}
+			c.signal(syscall.SIGKILL)
+			c.exits(-1)
+
+			w.config(approved)
+			again := w.remote("C1")
+			silent(t, again.post("s1", "chat", "[]"))
+			silent(t, again.post("s1", "Decision 1", "[]"))
+			w.holds(w.roots(1)[0].posted, "Relay: decisions.", "Decision 1")
+		})
+	}
 }
 
 func TestReplyBecomesInput(t *testing.T) {
@@ -751,6 +790,58 @@ func TestQuickResumeIsNoLoss(t *testing.T) {
 	w.roots(1)
 }
 
+func TestCleanExitBeforeTheResumeLine(t *testing.T) {
+	t.Parallel()
+	w := conversing(t, finalWaitEnv, "300ms")
+	c := w.remote("C1")
+	silent(t, c.sync("s1", ""))
+	thread := w.roots(1)[0].posted
+	w.followed(1)
+	c.signal(syscall.SIGKILL)
+	c.exits(-1)
+	w.holds(thread, contactLostText)
+
+	w.slack.setAnswer(func(call slackCall) slackAnswer {
+		if call.method == "chat.postMessage" {
+			return slackAnswer{body: `{"ok":false,"error":"not_in_channel"}`}
+		}
+		return slackAnswer{}
+	})
+	c = w.remote("C1")
+	says(t, c.sync("s1", ""), "not_in_channel")
+	c.signal(syscall.SIGTERM)
+	c.exits(0)
+	says(t, w.stateOf("s1"), "ended: clean")
+
+	w.slack.setAnswer(nil)
+	silent(t, w.remote("C1").sync("s1", ""))
+	w.holds(thread, contactLostText, contactBackText, resumedText)
+}
+
+func TestReplyHeldAfterANewerOne(t *testing.T) {
+	t.Parallel()
+	w := conversing(t)
+	c := w.remote("C1")
+	silent(t, c.post("s1", "", "[]"))
+	thread := w.roots(1)[0].posted
+	w.followed(1)
+	w.slack.say("T1", "C1", reply("C1", thread, "900.000000", "newer"))
+	c.gets("newer")
+	silent(t, c.sync("s1", ""))
+	says(t, w.stateOf("s1"), `last-reply-ts: "900.000000"`)
+	w.slack.say("T1", "C1", reply("C1", thread, "800.000000", "older"))
+	w.holds(thread, heldText)
+	says(t, w.stateOf("s1"), `last-reply-ts: "799.999999"`)
+	c.signal(syscall.SIGKILL)
+	c.exits(-1)
+
+	again := w.remote("C1")
+	silent(t, again.post("s1", "", "[]"))
+	again.gets("older", "newer")
+	silent(t, again.sync("s1", ""))
+	says(t, w.stateOf("s1"), `last-reply-ts: "900.000000"`)
+}
+
 func TestAnotherSessionInOneServer(t *testing.T) {
 	t.Parallel()
 	w := conversing(t)
@@ -772,7 +863,7 @@ func TestUnusableStateMakesANewThread(t *testing.T) {
 	t.Parallel()
 	for name, change := range map[string][2]string{
 		"channel": {"channel: C1", "channel: C2"}, "workspace": {"workspace: T1", "workspace: T2"},
-		"schema": {"schema-version: 1", "schema-version: 2"}, "malformed": {"channel: C1", "channel: ["},
+		"schema": {"schema-version: 1", "schema-version: 2"}, "fraction": {"schema-version: 1", "schema-version: 1.5"}, "malformed": {"channel: C1", "channel: ["},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1005,6 +1096,60 @@ func TestExitDuringAPause(t *testing.T) {
 	c.exits(0)
 	time.Sleep(500 * time.Millisecond)
 	w.holds(thread, before()...)
+}
+
+func TestResumeAfterAPause(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		signal   syscall.Signal
+		status   int
+		greeting string
+	}{
+		"clean exit": {syscall.SIGTERM, 0, resumedText},
+		"kill":       {syscall.SIGKILL, -1, contactBackText},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w, c, thread, _ := pausedSession(t)
+			w.answers("C1", thread, "dropped")
+			says(t, w.stateOf("s1"), "paused: true")
+			w.slack.become("C1", stubChannel{name: "C1", isPrivate: true})
+			c.signal(test.signal)
+			c.exits(test.status)
+
+			follows := len(w.slack.made("conversations.replies"))
+			again := w.remote("C1")
+			silent(t, again.post("s1", "", "[]"))
+			w.followed(follows + 1)
+			again.none(channelMethod, "elicitation/create")
+			w.holds(thread, before(test.greeting)...)
+			if got := w.stateOf("s1"); strings.Contains(got, "paused") {
+				t.Errorf("session.yml is %s", got)
+			}
+			w.answers("C1", thread, "hello")
+			again.gets("hello")
+		})
+	}
+}
+
+func TestNewerHubRefusesAPausedSession(t *testing.T) {
+	t.Parallel()
+	w := conversing(t)
+	w.config("routes:\n  repo:h/o/C1: {workspace: T1, channel: C1}\n")
+	w.set(versionEnv, "1.2.0")
+	c := w.remote("C1")
+	silent(t, c.sync("s1", ""))
+	c.asked()
+	w.killHub()
+	w.set(versionEnv, "1.5.0")
+	w.startHub()
+	const refusal = "This session runs slack-remote-control 1.2.0, and the hub runs 1.5.0."
+	if text, failed := c.tool(approveTool, nil)(); !failed || !strings.Contains(text, refusal) {
+		t.Errorf("approve_channel returns %q, failed %t", text, failed)
+	}
+	says(t, c.sync("s1", ""), "slack-remote-control: "+refusal)
+	silent(t, c.post("s1", "x", "[]"))
+	w.roots(0)
 }
 
 func TestUnapprovedRoute(t *testing.T) {

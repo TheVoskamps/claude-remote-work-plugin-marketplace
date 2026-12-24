@@ -192,14 +192,11 @@ func (c *conversation) setRelay(level string) error {
 		return err
 	}
 	c.state.Relay = level
-	if c.state.ThreadTS == "" {
-		c.relayUnsaid = true
-		return nil
-	}
+	c.relayUnsaid = c.relayUnsaid || c.state.ThreadTS == ""
 	if err := c.save(); err != nil {
 		return err
 	}
-	if c.pause != nil {
+	if c.state.ThreadTS == "" || c.pause != nil {
 		return nil
 	}
 	if err := c.sayRelay(); err != nil && !errors.Is(err, errPaused) {
@@ -236,14 +233,14 @@ func (c *conversation) begin(call hookCall) {
 }
 
 // end ends the current session, when another takes its place or the server got a
-// signal.
+// signal. A thread that has still to get the greeting is not told.
 func (c *conversation) end(ctx context.Context) error {
-	if c.state.ThreadTS == "" || c.greeting != "" {
+	if c.state.ThreadTS == "" {
 		c.stopListening()
 		return nil
 	}
 	var err error
-	if c.pause == nil {
+	if c.pause == nil && c.greeting == "" {
 		_, err = c.send(ctx, about(*c.route, opEnd, c.state.ThreadTS, endedText))
 	}
 	c.stopListening()
@@ -268,15 +265,20 @@ func (c *conversation) prepare() error {
 		return err
 	}
 	switch {
-	case c.pause != nil:
-		if !c.route.isApproved() || !c.pause.over && c.route.sameApproval(c.pause.of) {
-			return errPaused
+	case c.pause == nil:
+		if !c.route.isApproved() {
+			c.startPause(c.unapproved())
 		}
+	case c.route.isApproved() && (c.pause.over || !c.route.sameApproval(c.pause.of)):
 		c.endPause()
-	case !c.route.isApproved():
-		c.startPause(c.unapproved())
 	}
 	if c.pause != nil {
+		// An approval cannot help a session that the hub has refused for its version.
+		if hub, err := c.server.hub(); err == nil {
+			if refused := hub.refused.Load(); refused != nil {
+				return c.note(postFailure, refused)
+			}
+		}
 		return errPaused
 	}
 	return c.openThread()
@@ -327,18 +329,26 @@ func (c *conversation) recall() error {
 		return err
 	}
 	c.recalled = true
-	if c.state.Relay != "" {
+	unsaved := c.state.Relay != "" // set_relay came before the session's ID
+	if unsaved {
 		state.Relay = c.state.Relay
 	}
-	if err != nil || state.Workspace != c.route.workspace || state.Channel != c.route.channel {
+	if err != nil || state.ThreadTS == "" || state.Workspace != c.route.workspace || state.Channel != c.route.channel {
+		c.relayUnsaid = c.relayUnsaid || state.ThreadTS == "" && state.Relay != ""
 		c.state = sessionState{Workspace: c.route.workspace, Channel: c.route.channel, Relay: state.Relay}
-		return nil
+	} else {
+		c.state = state
+		c.seen, c.settled = state.LastReplyTS, state.LastReplyTS
+		c.greeting = contactBackText
+		if state.Ended == endedClean {
+			c.greeting = resumedText
+		}
+		if c.pause != nil && !state.Paused {
+			c.state.Paused, unsaved = true, true
+		}
 	}
-	c.state = state
-	c.seen, c.settled = state.LastReplyTS, state.LastReplyTS
-	c.greeting = contactBackText
-	if state.Ended == endedClean {
-		c.greeting = resumedText
+	if unsaved {
+		_ = c.save() // note has seen to a failure.
 	}
 	return nil
 }
@@ -377,15 +387,21 @@ func (c *conversation) openThread() error {
 	return nil
 }
 
-// greet posts the greeting, if there is one still to post.
+// greet posts the greeting, if there is one still to post. When the session ended
+// during a pause, that ends the pause, and no reply from before is delivered.
 func (c *conversation) greet() error {
 	if c.greeting == "" {
 		return nil
 	}
-	if _, err := c.say(c.greeting, nil); err != nil {
+	posted, err := c.say(c.greeting, nil)
+	if err != nil {
 		return err
 	}
 	c.greeting, c.state.Ended = "", ""
+	if c.state.Paused {
+		c.skip(posted.TS, false)
+		return nil
+	}
 	_ = c.save() // note or startPause has seen to a failure.
 	return nil
 }
@@ -421,9 +437,10 @@ func (c *conversation) rename() {
 	}
 }
 
-// save writes the session's file once the session has a thread.
+// save writes the session's file once the session has an ID, and a thread or a
+// relay level of its own.
 func (c *conversation) save() error {
-	if c.state.ThreadTS == "" {
+	if c.id == "" || c.state.ThreadTS == "" && c.state.Relay == "" {
 		return nil
 	}
 	return c.note(stateFailure, saveSessionState(c.id, c.state))
@@ -510,6 +527,8 @@ func (c *conversation) startPause(why string) {
 	}
 	paused := &pause{of: *c.route}
 	c.pause = paused
+	c.unposted = nil
+	c.skip(c.seen, c.state.ThreadTS != "")
 	if c.stream != nil {
 		// The hub must not take the end of the stream for the end of the session.
 		// The request names the stream's approval, since the route may have none.
@@ -518,8 +537,6 @@ func (c *conversation) startPause(why string) {
 		c.stopListening()
 		_, _ = c.send(c.ctx, about(of, opEnd, c.state.ThreadTS, "")) // A failure does not hold up the pause.
 	}
-	c.held, c.unposted = nil, nil
-	c.settle(c.seen)
 
 	if err := c.readRoute(); err != nil {
 		c.dialogFailed(paused, why, err)
@@ -583,12 +600,22 @@ func (c *conversation) endPause() {
 		if c.pause == nil { // A later call can then try again.
 			paused.over = true
 			c.pause = paused
+			c.state.Paused = true // greet may have cleared it.
+			_ = c.save()          // note has seen to a failure.
 		}
 		return
 	}
-	c.seen = posted.TS
-	c.settle(posted.TS)
+	c.skip(posted.TS, false)
 	c.listen()
+}
+
+// skip drops the held replies and records that no reply up to ts needs delivery,
+// and whether the session is paused.
+func (c *conversation) skip(ts string, paused bool) {
+	c.held = nil
+	c.seen, c.settled = ts, ts
+	c.state.LastReplyTS, c.state.Paused = ts, paused
+	_ = c.save() // note has seen to a failure.
 }
 
 // listen has follow subscribe to the thread with the route's approval, unless
@@ -701,6 +728,7 @@ func (c *conversation) receiveReply(reply personReply) {
 	}
 	if c.turnOpen {
 		c.held = append(c.held, reply)
+		c.settle(c.settled)         // Slack can deliver a reply after a newer one that is settled.
 		_, _ = c.say(heldText, nil) // note or startPause has seen to a failure.
 		return
 	}
@@ -740,14 +768,19 @@ func (c *conversation) deliver(reply personReply) {
 }
 
 // settle records that the replies up to ts, but for the held ones, need no
-// delivery. It leaves the session's file alone while the first held reply is no
-// newer than what it would record there, since a resumed session has still to get
-// that reply.
+// delivery. The session's file keeps a time before the oldest held reply, since a
+// resumed session has still to get that reply. It then also gets again the replies
+// that are newer than that one and were delivered before it.
 func (c *conversation) settle(ts string) {
 	c.settled = newestTS(c.settled, ts)
 	last := c.settled
-	if len(c.held) > 0 && compareTS(c.held[0].TS, last) <= 0 {
-		return
+	for _, reply := range c.held {
+		if compareTS(reply.TS, last) <= 0 {
+			last = beforeTS(reply.TS)
+		}
+	}
+	if last != c.settled && compareTS(c.state.LastReplyTS, last) <= 0 {
+		return // The file has such a time.
 	}
 	if last != c.state.LastReplyTS {
 		c.state.LastReplyTS = last

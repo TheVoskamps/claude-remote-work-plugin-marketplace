@@ -162,9 +162,10 @@ func parseOlderClients(node *yaml.Node) (olderClients, error) {
 	if text == sameMajor {
 		return olderClients{sameMajor: true}, nil
 	}
-	// A number out of range gives the highest one.
+	// A number out of range gives the highest one. ParseUint reports the range
+	// before it has seen what follows the digits.
 	minors, err := strconv.ParseUint(text, 10, 64)
-	if err != nil && !errors.Is(err, strconv.ErrRange) {
+	if err != nil && (!errors.Is(err, strconv.ErrRange) || strings.Trim(text, "0123456789") != "") {
 		return olderClients{}, fmt.Errorf("`%s` is %q, which is neither a whole number of 0 or more nor %s", olderClientsKey, text, sameMajor)
 	}
 	return olderClients{minors: minors}, nil

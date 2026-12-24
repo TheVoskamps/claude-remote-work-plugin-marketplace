@@ -25,20 +25,26 @@ var (
 	plainPreview = strings.NewReplacer("`", "ˋ", "<", "‹", ">", "›").Replace
 
 	// In a list a fence can be indented by any width.
-	fencePattern   = regexp.MustCompile("^[ \t]*(`{3,}|~{3,})(.*)$")
+	fencePattern = regexp.MustCompile("^[ \t]*(`{3,}|~{3,})(.*)$")
+	// A list item can start with another list, so a line can have several markers.
+	markersPattern = regexp.MustCompile(`^(?:[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)*`)
 	headingPattern = regexp.MustCompile(`^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$`)
 	bulletPattern  = regexp.MustCompile(`^([ \t]*)[-*]([ \t]+)`)
 	linkPattern    = regexp.MustCompile(`^\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(((?:[^\s()]|\([^\s()]*\))+)(?:\s+"[^"]*")?\)`)
 )
 
 // toMrkdwn converts GitHub-flavoured Markdown to Slack's mrkdwn, line by line. It
-// converts no line of a fenced code block.
+// converts nothing of a fenced code block but the list markers before its start.
 func toMrkdwn(markdown string) string {
 	lines := strings.Split(markdown, "\n")
 	fence := ""
 	for i, line := range lines {
 		line = strings.TrimSuffix(line, "\r")
-		match := fencePattern.FindStringSubmatch(line)
+		markers := ""
+		if fence == "" {
+			markers = markersPattern.FindString(line)
+		}
+		match := fencePattern.FindStringSubmatch(line[len(markers):])
 		switch {
 		case fence != "":
 			// A fence ends with at least as many of the same characters alone.
@@ -47,6 +53,7 @@ func toMrkdwn(markdown string) string {
 			}
 		case match != nil && (match[1][0] == '~' || !strings.Contains(match[2], "`")):
 			fence = match[1]
+			lines[i] = lineToMrkdwn(markers) + lines[i][len(markers):]
 		default:
 			lines[i] = lineToMrkdwn(line)
 		}
@@ -75,7 +82,7 @@ func inlineToMrkdwn(text string, bold bool) string {
 			continue
 		}
 		if link := linkPattern.FindStringSubmatch(text); link != nil {
-			label := escapeMrkdwn(strings.ReplaceAll(link[1], "**", ""))
+			label := escapeMrkdwn(withoutBoldMarks(link[1]))
 			converted.WriteString("<" + escapeMrkdwn(link[2]) + "|" + label + ">")
 			text = text[len(link[0]):]
 			continue
@@ -101,6 +108,25 @@ func inlineToMrkdwn(text string, bold bool) string {
 		text = text[plain:]
 	}
 	return converted.String()
+}
+
+// withoutBoldMarks returns text without each ** outside its code spans.
+func withoutBoldMarks(text string) string {
+	var plain strings.Builder
+	for text != "" {
+		if rest, marked := strings.CutPrefix(text, "**"); marked {
+			text = rest
+			continue
+		}
+		length := len(codeSpan(text))
+		if length == 0 {
+			// Backticks that start no code span stay together.
+			length = max(1, len(text)-len(strings.TrimLeft(text, "`")))
+		}
+		plain.WriteString(text[:length])
+		text = text[length:]
+	}
+	return plain.String()
 }
 
 // boldText returns the bold text between the ** that text starts with and the **
