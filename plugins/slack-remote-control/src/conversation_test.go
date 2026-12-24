@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1241,41 +1243,119 @@ func TestChannelChangesAsThePauseEnds(t *testing.T) {
 
 func TestPauseWithoutAStreamDropsClicks(t *testing.T) {
 	t.Parallel()
-	w := conversing(t, finalWaitEnv, "1m")
-	c := w.remote("C1")
-	silent(t, c.sync("s1", ""))
-	thread := w.roots(1)[0].posted
-	w.followed(1)
-	c.signal(syscall.SIGKILL)
-	c.exits(-1)
-	time.Sleep(200 * time.Millisecond) // The hub has still to notice that.
-	envelope := w.clicks("U1", "C1", thread, allowAction, "abcde")
-	eventually(t, "the click is acknowledged", func() bool { return w.slack.acknowledged(envelope) })
+	const unapproved = "routes:\n  repo:h/o/C1: {workspace: T1, channel: C1}\n"
+	for name, test := range map[string]struct {
+		stop func(*world)
+		dies bool // the session is killed in the pause, and resumed once the route is approved
+	}{
+		"changed channel":    {stop: func(w *world) { w.slack.become("C1", renamed) }},
+		"no approval":        {stop: func(w *world) { w.config(unapproved) }},
+		"death in the pause": {stop: func(w *world) { w.config(unapproved) }, dies: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := conversing(t, finalWaitEnv, "1m")
+			click := func(thread string) {
+				t.Helper()
+				envelope := w.clicks("U1", "C1", thread, allowAction, "abcde")
+				eventually(t, "the click is acknowledged", func() bool { return w.slack.acknowledged(envelope) })
+			}
+			approved := w.readConfig()
+			c := w.remote("C1")
+			silent(t, c.sync("s1", ""))
+			thread := w.roots(1)[0].posted
+			w.followed(1)
+			c.signal(syscall.SIGKILL)
+			c.exits(-1)
+			time.Sleep(200 * time.Millisecond) // The hub has still to notice that.
+			click(thread)
 
+			test.stop(w)
+			again := w.remote("C1")
+			silent(t, again.sync("s1", ""))
+			_, answer := again.asked()
+			click(thread)
+			held, release := make(chan struct{}), make(chan struct{})
+			var first atomic.Bool
+			w.slack.setAnswer(func(call slackCall) slackAnswer {
+				if call.method == "conversations.replies" && first.CompareAndSwap(false, true) {
+					close(held)
+					<-release
+				}
+				return slackAnswer{}
+			})
+			texts := []string{contactBackText, approvedText}
+			if test.dies {
+				says(t, w.stateOf("s1"), "paused: true")
+				again.signal(syscall.SIGKILL)
+				again.exits(-1)
+				w.config(approved)
+				again = w.remote("C1")
+				silent(t, again.sync("s1", ""))
+				texts = texts[:1]
+			} else {
+				w.approvals()
+				answer(accept)
+			}
+			<-held
+			// The stream starts once the request is there for a kept click to answer.
+			again.requestPermission("abcde", "Bash", "", "")
+			texts = append(texts, `Permission requested: Bash. Reply "yes abcde" or "no abcde".`)
+			eventually(t, "the prompt is posted", func() bool { return len(w.inThread(thread)) == len(texts) })
+			silent(t, again.sync("s1", "")) // The hub has then answered the post before it.
+			close(release)
+			w.followed(2)
+			again.none(permissionMethod)
+			w.holds(thread, texts...)
+		})
+	}
+}
+
+func TestPauseEndsOnceWithoutAStream(t *testing.T) {
+	w := conversing(t)
+	w.startHub()
 	w.slack.become("C1", renamed)
-	again := w.remote("C1")
-	silent(t, again.sync("s1", ""))
-	_, answer := again.asked()
-	held, release := make(chan struct{}), make(chan struct{})
-	var first atomic.Bool
+	w.config(strings.Replace(w.readConfig(), "channel-name: C1", "channel-name: "+renamed.name, 1))
+	for _, name := range []string{"XDG_CONFIG_HOME", "XDG_STATE_HOME"} {
+		at := slices.IndexFunc(w.environ, func(setting string) bool { return strings.HasPrefix(setting, name+"="+w.root) })
+		t.Setenv(name, strings.TrimPrefix(w.environ[at], name+"="))
+	}
+	t.Setenv("HOME", "")
+	state := os.Getenv("XDG_STATE_HOME")
 	w.slack.setAnswer(func(call slackCall) slackAnswer {
-		if call.method == "conversations.replies" && first.CompareAndSwap(false, true) {
-			close(held)
-			<-release
+		if call.text == approvedText {
+			// The server then finds no hub to subscribe at.
+			_ = os.Setenv("XDG_STATE_HOME", "")
 		}
 		return slackAnswer{}
 	})
-	w.approvals()
-	answer(accept)
-	<-held
-	// The stream starts once the request is there for a kept click to answer.
-	again.requestPermission("abcde", "Bash", "", "")
-	eventually(t, "the prompt is posted", func() bool { return len(w.inThread(thread)) == 3 })
-	silent(t, again.sync("s1", "")) // The hub has then answered the post before it.
-	close(release)
-	w.followed(2)
-	again.none(permissionMethod)
-	w.holds(thread, contactBackText, approvedText, `Permission requested: Bash. Reply "yes abcde" or "no abcde".`)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c := newConversation(ctx, &sessionServer{out: io.Discard, jobs: newJobs(), waiting: map[string]chan rpcMessage{}})
+	old := route{key: "repo:h/o/C1", workspace: "T1", channel: "C1", approvedID: "C1", record: recordOf("C1")}
+	c.repo, c.route, c.pause = &repository{"h", "o", "C1"}, &old, &pause{of: old}
+	c.id, c.recalled = "s1", true
+	c.state = sessionState{Workspace: "T1", Channel: "C1", ThreadTS: root, Paused: true}
+	c.endPause()
+	if c.pause != nil || c.stream != nil || c.state.Paused {
+		t.Errorf("the pause is %v and the stream %v", c.pause, c.stream)
+	}
+	if err := os.Setenv("XDG_STATE_HOME", state); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.prepare(); err != nil || c.stream == nil {
+		t.Errorf("the next call gives %v, and the stream %v", err, c.stream)
+	}
+	w.holds(root, approvedText)
+}
+
+func TestClickAfterALaterPauseIsDropped(t *testing.T) {
+	first, second, third := &threadStream{}, &threadStream{}, &threadStream{}
+	first.next = second
+	if !first.leadsTo(first) || !first.leadsTo(second) || first.leadsTo(third) || first.leadsTo(nil) {
+		t.Error("a stream leads to another one than those that listen put in its place")
+	}
 }
 
 func TestExitDuringAPause(t *testing.T) {

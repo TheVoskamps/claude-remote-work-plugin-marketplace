@@ -63,6 +63,7 @@ type conversation struct {
 	lines    []string    // for the person, at the end of a hook call
 	causes   map[string]string
 	pause    *pause // nil while the session is not paused
+	resumes  int    // how many times endPause has told a thread that its pause is over
 	saidNo   bool   // the person was told that Slack stays stopped
 	saidWhy  bool   // the person was told why Slack is stopped
 
@@ -98,7 +99,18 @@ type currentSession struct {
 type threadStream struct {
 	stop     context.CancelFunc
 	approved channelRecord
-	replaced bool // listen put another one in its place
+	next     *threadStream // the one that listen put in its place
+}
+
+// leadsTo reports whether only calls of listen lie between the stream and another
+// one, or the two are the same.
+func (s *threadStream) leadsTo(other *threadStream) bool {
+	for ; s != nil; s = s.next {
+		if s == other {
+			return true
+		}
+	}
+	return false
 }
 
 // pause is a time in which the session posts nothing.
@@ -372,6 +384,11 @@ func (c *conversation) openThread() error {
 		c.seen, c.settled = posted.TS, posted.TS
 		_ = c.save() // note has seen to a failure.
 	}
+	if c.state.Paused { // The session died in a pause, which greet ends.
+		if err := c.dropClicks(); err != nil {
+			return err
+		}
+	}
 	if err := c.greet(); err != nil {
 		return err
 	}
@@ -603,19 +620,22 @@ func (c *conversation) approved(of route) {
 // endPause ends the pause once it has told the thread, if there is one, and then
 // listens for the replies after that message.
 func (c *conversation) endPause() {
-	paused := c.pause
+	paused, resumes := c.pause, c.resumes
 	c.pause = nil
 	if c.state.ThreadTS == "" {
 		return
 	}
-	err := c.greet()
+	err := c.dropClicks()
+	if err == nil {
+		err = c.greet()
+	}
 	var posted slackMessage
 	if err == nil {
 		posted, err = c.say(approvedText, nil)
 	}
 	if err != nil {
-		// With a stream, another endPause within the failed post has ended the pause.
-		if c.pause == nil && c.stream == nil { // A later call can then try again.
+		// Another endPause within the failed post can have told the thread.
+		if c.pause == nil && c.resumes == resumes { // A later call can then try again.
 			paused.over = true
 			c.pause = paused
 			c.state.Paused = true // greet may have cleared it.
@@ -623,8 +643,15 @@ func (c *conversation) endPause() {
 		}
 		return
 	}
+	c.resumes++
 	c.skip(posted.TS, false)
 	c.listen()
+}
+
+// dropClicks has the hub drop the clicks that it keeps for the thread's next stream.
+func (c *conversation) dropClicks() error {
+	_, err := c.request(postFailure, about(*c.route, opEnd, c.state.ThreadTS, ""))
+	return err
 }
 
 // skip drops the held replies and records that no reply up to ts needs delivery,
@@ -646,12 +673,12 @@ func (c *conversation) listen() {
 	if c.note(streamFailure, err) != nil {
 		return
 	}
-	if c.stream != nil {
-		c.stream.replaced = true
-	}
-	c.stopListening()
 	ctx, cancel := context.WithCancel(c.ctx)
 	stream := &threadStream{stop: cancel, approved: c.route.record}
+	if c.stream != nil {
+		c.stream.next = stream
+	}
+	c.stopListening()
 	c.stream = stream
 	request := about(*c.route, opSubscribe, c.state.ThreadTS, "")
 	request.After, request.Final = c.seen, &finalReply{contactLostText}
@@ -694,7 +721,7 @@ func (c *conversation) follow(ctx context.Context, hub *hubClient, request hubRe
 		case eventInteractive:
 			// The next stream brings a reply again that this one had, but not a click.
 			c.server.jobs.add(func() {
-				if c.stream == stream || stream.replaced && c.pause == nil {
+				if stream.leadsTo(c.stream) {
 					c.receiveClick(event.data)
 				}
 			})

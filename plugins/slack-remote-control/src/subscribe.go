@@ -118,6 +118,13 @@ func (s *subscription) unreadClicks(left bool) []streamItem {
 	return unread
 }
 
+// holdsClick reports whether an interaction is still to be sent.
+func (s *subscription) holdsClick() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.ContainsFunc(s.held, func(item streamItem) bool { return item.interaction != nil })
+}
+
 // begin marks the stream as open. It returns false when end was called before.
 func (s *subscription) begin() bool {
 	s.mu.Lock()
@@ -137,6 +144,13 @@ func (s *subscription) end(current channelRecord) bool {
 	s.changed = &current
 	s.stop()
 	return s.open
+}
+
+// isStopped reports whether end was called.
+func (s *subscription) isStopped() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.changed != nil
 }
 
 // finish marks the stream as ended and returns what the channel had become when
@@ -166,29 +180,28 @@ func (h *hub) register(sub *subscription) {
 	}
 }
 
-// departure is why a subscription ends, and so what its client does next.
-type departure int
-
-const (
-	// forGood drops the clicks. The channel changed, or the workspace's tokens are
-	// missing or refused. The clicks are gone also where Slack accepts the same token
-	// again within returnWait and a new subscribe succeeds.
-	forGood      departure = iota
-	disconnected           // the client left, and may be lost
-	endedByHub             // the client is there, and subscribes again
-)
-
-// unregister removes a subscription. Unless that is for good, it has no `final` or
-// the hub drains, the thread's other subscribers get the clicks its client may not
-// have, or waitForReturn waits for one. The caller of unregister is an open request.
-func (h *hub) unregister(sub *subscription, why departure) {
+// unregister removes a stream's subscription and returns what the channel had become
+// when that is why the stream ended, or else nil. It does nothing and returns false
+// when endSubscription has first to send clicks. Unless the channel changed, the
+// subscription has no `final` or the hub drains, the thread's other subscribers get
+// the clicks its client may not have, or waitForReturn waits for one. The caller of
+// unregister is an open request.
+func (h *hub) unregister(client context.Context, s *stream) (current *channelRecord, done bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	delete(h.subscriptions, sub)
-	if why == forGood || sub.final == "" || h.draining {
-		return
+	sub := s.sub
+	left := client.Err() != nil || s.broken
+	// No click arrives while h.mu is held. A draining hub can get one until its Slack
+	// connection closes, which sendLastClicks waits for, and keeps none.
+	if !left && !s.refused && !s.lastSent && !sub.isStopped() && (h.draining || sub.holdsClick()) {
+		return nil, false
 	}
-	clicks := sub.unreadClicks(why == disconnected)
+	current = sub.finish()
+	delete(h.subscriptions, sub)
+	if current != nil || sub.final == "" || h.draining {
+		return current, true
+	}
+	clicks := sub.unreadClicks(left)
 	alone := true
 	for other := range h.subscriptions {
 		if other.thread() == sub.thread() {
@@ -199,11 +212,11 @@ func (h *hub) unregister(sub *subscription, why departure) {
 		}
 	}
 	if !alone {
-		return
+		return nil, true
 	}
 	request := &hubRequest{Op: opEnd, Workspace: sub.workspace, Channel: sub.channel, Approved: &sub.approved, ThreadTS: sub.threadTS}
 	wait := returnWait
-	if why == disconnected {
+	if left {
 		request.Text, wait = sub.final, finalWait
 	}
 	ctx, cancel := context.WithCancel(h.drained)
@@ -211,6 +224,7 @@ func (h *hub) unregister(sub *subscription, why departure) {
 	h.finals[sub.thread()] = waiting
 	h.open++
 	go h.waitForReturn(ctx, waiting, wait, request)
+	return nil, true
 }
 
 // waitingFinal is a thread without a subscriber that may still get another one.
@@ -361,8 +375,9 @@ type stream struct {
 	release  func() bool // keeps the end of ended from reaching w; set once answered
 	answered bool        // answer was called
 	broken   bool        // a write failed
-	refused  bool        // a check of the channel failed for good
+	refused  bool        // a call that the stream needs failed for good
 	lost     bool        // eventLost was written, and eventReestablished not since
+	lastSent bool        // sendLastClicks was called
 }
 
 // subscribe streams what happens in a thread until the stream has to end. It
@@ -382,19 +397,8 @@ func (h *hub) subscribe(w http.ResponseWriter, client context.Context, request *
 	h.register(sub)
 	err := h.feed(ctx, s)
 	var refusal *wireError
-	refused := errors.As(err, &refusal)
-	if h.drained.Err() != nil && !refused && !s.refused {
-		h.sendLastClicks(client, s)
-	}
-	current := sub.finish()
-	why := endedByHub
-	switch {
-	case current != nil, refused && (refusal.Code == codeNoTokens || refusal.Code == codeTokensRefused):
-		why = forGood
-	case client.Err() != nil, s.broken:
-		why = disconnected
-	}
-	h.unregister(sub, why)
+	s.refused = s.refused || errors.As(err, &refusal)
+	current := h.endSubscription(ctx, client, s)
 	switch {
 	case s.answered && current != nil:
 		// An error holds only text, which always encodes.
@@ -409,6 +413,24 @@ func (h *hub) subscribe(w http.ResponseWriter, client context.Context, request *
 		return errSendAgain
 	}
 	return h.describe(request, err)
+}
+
+// endSubscription sends the held interactions to a stream that can still take them,
+// and then removes its subscription, with none coming in between. It returns what the
+// channel had become when that is why the stream ended, or else nil. ctx ends with
+// client or once the hub has drained.
+func (h *hub) endSubscription(ctx, client context.Context, s *stream) *channelRecord {
+	for {
+		current, done := h.unregister(client, s)
+		switch {
+		case done:
+			return current
+		case h.isDraining():
+			h.sendLastClicks(client, s)
+		default:
+			h.sendClicks(s, func() bool { return h.mayDeliver(ctx, s) })
+		}
+	}
 }
 
 // feed feeds a stream over the workspace's Slack connections, one after the
@@ -440,7 +462,6 @@ func (h *hub) feed(ctx context.Context, s *stream) error {
 			continue
 		}
 		if open.toReconnect() {
-			h.sendClicks(s, func() bool { return h.mayDeliver(ctx, s) })
 			return nil
 		}
 		s.lost = true
@@ -647,6 +668,8 @@ func (h *hub) sendClicks(s *stream, mayDeliver func() bool) {
 // hub does not have them. One check of the channel serves them all, since none
 // arrives after it. That check takes at most slackTimeout, as a last Slack call does.
 func (h *hub) sendLastClicks(client context.Context, s *stream) {
+	s.lastSent = true
+	<-h.drained.Done() // It follows soon once h.draining is set.
 	h.mu.Lock()
 	next := h.openings[s.sub.workspace]
 	h.mu.Unlock()

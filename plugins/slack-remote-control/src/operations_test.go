@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http/httptest"
 	"os"
@@ -337,6 +338,129 @@ func TestClickReachesTheNextSubscriber(t *testing.T) {
 	w.followBody(lastWords).open().quiet()
 }
 
+func TestClickOutlivesRefusedTokens(t *testing.T) {
+	t.Parallel()
+	w := listening(t)
+	stream := w.followBody(lastWords).open()
+	held, release := w.holdCheck()
+	defer close(release)
+	envelope := w.click()
+	<-held
+	w.slack.setAnswer(func(call slackCall) slackAnswer {
+		if call.method == "apps.connections.open" {
+			return slackAnswer{body: `{"ok":false,"error":"invalid_auth"}`}
+		}
+		return slackAnswer{}
+	})
+	w.slack.socketsOf("T1")[0].CloseNow()
+	stream.hears(eventLost)
+	stream.ends()
+	w.followBody(lastWords).fails(codeTokensRefused)
+	w.slack.setAnswer(nil)
+	stream = w.followBody(lastWords).open()
+	stream.getsClick(envelope)
+	stream.quiet()
+}
+
+// hubOver returns a hub that is not served, with an opening that has a session.
+func hubOver(slack *slackStub, output io.Writer) (h *hub, first *opening) {
+	h = newHub(nil, log.New(output, "", 0))
+	h.slack.baseURL = slack.URL + "/api/"
+	h.tokens = map[string]tokenPair{"T1": goodPair("T1")}
+	first = opened(nil)
+	h.setOpening("T1", first)
+	return h, first
+}
+
+// opened returns an opening that has a session.
+func opened(closed chan struct{}) *opening {
+	next := newOpening(closed)
+	next.session = newSession()
+	close(next.done)
+	return next
+}
+
+// clicked gives the hub a click in the thread root.
+func (h *hub) clicked(t *testing.T, envelope string) {
+	t.Helper()
+	if err := h.deliverInteraction("T1", envelope, []byte(`{"channel":{"id":"C1"},"message":{"thread_ts":"`+root+`"}}`)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// subscribed subscribes to the thread root, and returns the answer and a channel that
+// closes with its end.
+func (h *hub) subscribed(ctx context.Context, t *testing.T) (answer *httptest.ResponseRecorder, ended chan struct{}) {
+	t.Helper()
+	record := recordOf("C1")
+	request := &hubRequest{Op: opSubscribe, Workspace: "T1", Channel: "C1", Approved: &record, ThreadTS: root}
+	answer, ended = httptest.NewRecorder(), make(chan struct{})
+	go func() {
+		defer close(ended)
+		if failure := h.subscribe(answer, ctx, request); failure != nil {
+			t.Errorf("the subscribe fails: %v", failure)
+		}
+	}()
+	eventually(t, "the hub has an open stream", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		for sub := range h.subscriptions {
+			sub.mu.Lock()
+			defer sub.mu.Unlock()
+			return sub.open
+		}
+		return false
+	})
+	return answer, ended
+}
+
+func TestClickBeforeTheEndOfTheSubscription(t *testing.T) {
+	t.Parallel()
+	h, _ := hubOver(newSlackStub(t), io.Discard)
+	record := recordOf("C1")
+	request := &hubRequest{Op: opSubscribe, Workspace: "T1", Channel: "C1", Approved: &record, ThreadTS: root}
+	client, leave := context.WithCancel(context.Background())
+	defer leave()
+	answer := httptest.NewRecorder()
+	s := &stream{w: answer, ended: client, request: request, pair: goodPair("T1"), sub: newSubscription(request, leave), sent: map[string]bool{}}
+	h.register(s.sub)
+	h.clicked(t, "e1")
+	if _, done := h.unregister(client, s); done {
+		t.Error("the subscription ends before its click is sent")
+	}
+	if changed := h.endSubscription(client, client, s); changed != nil || len(h.subscriptions) != 0 {
+		t.Errorf("the channel became %v, and the hub has %v", changed, h.subscriptions)
+	}
+	if got := answer.Body.String(); strings.Count(got, "event: interactive") != 1 {
+		t.Errorf("the stream has %q", got)
+	}
+}
+
+func TestClickBeforeADrainBegins(t *testing.T) {
+	t.Parallel()
+	h, first := hubOver(newSlackStub(t), io.Discard)
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	defer cancel()
+	answer, ended := h.subscribed(ctx, t)
+	// The hub refuses new work, but has not closed its connections yet.
+	h.mu.Lock()
+	h.draining = true
+	h.mu.Unlock()
+	closed := make(chan struct{})
+	h.setOpening("T1", opened(closed))
+	first.session.drop(errReconnect)
+	time.Sleep(100 * time.Millisecond)
+	h.clicked(t, "e1")
+	h.drain()
+	time.Sleep(100 * time.Millisecond)
+	h.clicked(t, "e2")
+	close(closed)
+	<-ended
+	if got := answer.Body.String(); strings.Count(got, "event: interactive") != 2 {
+		t.Errorf("the stream has %q", got)
+	}
+}
+
 func TestRefusedCheckEndsTheStreamBeforeADrop(t *testing.T) {
 	t.Parallel()
 	slack := newSlackStub(t)
@@ -349,42 +473,19 @@ func TestRefusedCheckEndsTheStreamBeforeADrop(t *testing.T) {
 	})
 	// The hub logs the refusal between the check and what it does next, so the
 	// connection drops there.
-	first, second := newOpening(nil), newOpening(nil)
-	first.session, second.session = newSession(), newSession()
-	close(first.done)
-	close(second.done)
 	var h *hub
-	h = newHub(nil, log.New(writerFunc(func(line []byte) (int, error) {
+	var first *opening
+	h, first = hubOver(slack, writerFunc(func(line []byte) (int, error) {
 		if strings.Contains(string(line), "ended a stream") {
-			h.setOpening("T1", second)
+			h.setOpening("T1", opened(nil))
 			first.session.drop(errors.New("the connection broke"))
 		}
 		return len(line), nil
-	}), "", 0))
-	h.slack.baseURL = slack.URL + "/api/"
-	h.tokens = map[string]tokenPair{"T1": goodPair("T1")}
-	h.setOpening("T1", first)
-
-	record := recordOf("C1")
-	request := &hubRequest{Op: opSubscribe, Workspace: "T1", Channel: "C1", Approved: &record, ThreadTS: root}
+	}))
 	ctx, cancel := context.WithTimeout(context.Background(), patience)
 	defer cancel()
-	answer := httptest.NewRecorder()
-	ended := make(chan struct{})
-	go func() {
-		defer close(ended)
-		if failure := h.subscribe(answer, ctx, request); failure != nil {
-			t.Errorf("the subscribe fails: %v", failure)
-		}
-	}()
-	eventually(t, "the hub has the subscription", func() bool {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		return len(h.subscriptions) == 1
-	})
-	if err := h.deliverInteraction("T1", "e1", []byte(`{"channel":{"id":"C1"},"message":{"thread_ts":"`+root+`"}}`)); err != nil {
-		t.Fatal(err)
-	}
+	answer, ended := h.subscribed(ctx, t)
+	h.clicked(t, "e1")
 	<-ended
 	if got := answer.Body.String(); ctx.Err() != nil || got != "" {
 		t.Errorf("after a refused check the stream has %q, %v", got, ctx.Err())
