@@ -189,7 +189,7 @@ func (c *converter) add(line string) {
 		indent := at.indent()
 		at.skip(indent)
 		rest := at.rest()
-		// Within a list a fence can be indented by any width.
+		// Within a list a fence can be indented by any width, unless a paragraph goes on.
 		if fence := fencePattern.FindStringSubmatch(rest); fence != nil && (fence[1][0] == '~' || !strings.Contains(fence[2], "`")) &&
 			(indent <= maxIndent || !continues && inItem(c.containers[:entered])) {
 			leave(false)

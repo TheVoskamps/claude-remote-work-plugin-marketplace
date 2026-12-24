@@ -27,7 +27,7 @@ type inlineText struct {
 	spans   map[int]int // code spans: their ends
 	links   map[int]inlineLink
 	strongs map[int]int  // the ** that start bold texts: the ** that end them
-	italics map[int]bool // the single * beside a ** in one run
+	italics map[int]bool // the single * of each pair that has one in a longer run
 }
 
 type inlineLink struct {

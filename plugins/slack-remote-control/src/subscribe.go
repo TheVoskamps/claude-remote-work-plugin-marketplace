@@ -175,9 +175,9 @@ const (
 	endedByHub                    // the client is there, and subscribes again
 )
 
-// unregister removes a subscription. Unless that is for good, the clicks its client
-// may not have go to the thread's other subscribers. When there are none,
-// waitForReturn waits for one. The caller of unregister is an open request.
+// unregister removes a subscription. Unless that is for good, it has no `final` or
+// the hub drains, the thread's other subscribers get the clicks its client may not
+// have, or waitForReturn waits for one. The caller of unregister is an open request.
 func (h *hub) unregister(sub *subscription, why departure) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
