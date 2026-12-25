@@ -40,7 +40,8 @@
 #
 # Environment:
 #   DASEL_INSTALL_DIR  Directory dasel is installed into, as `dasel` with
-#                      mode 0755. Defaults to /usr/local/bin.
+#                      mode 0755, created with its parents when missing.
+#                      Defaults to /usr/local/bin.
 #
 # Supported platforms: linux and darwin, each on amd64 and arm64.
 #
@@ -51,8 +52,11 @@
 #   - Otherwise the release asset for this platform is downloaded with
 #     curl, retrying transient failures, and checked with `sha256sum`, or
 #     with `shasum -a 256` where `sha256sum` is absent.
+#   - A missing DASEL_INSTALL_DIR is created, parents included, through
+#     `sudo` only when the caller is not root and cannot write its nearest
+#     existing ancestor.
 #   - The install runs through `sudo` only when the caller is not root and
-#     cannot write DASEL_INSTALL_DIR.
+#     cannot write DASEL_INSTALL_DIR, decided once the directory exists.
 #   - After keeping or installing, PATH must resolve `dasel` to
 #     DASEL_INSTALL_DIR/dasel, or to no file at all, so that a caller
 #     installing into a directory outside PATH still succeeds.
@@ -61,7 +65,8 @@
 #   0 -- DASEL_INSTALL_DIR holds dasel 3.12.1, and PATH resolves `dasel`
 #        to it or to nothing
 #   1 -- unsupported platform, failed download, checksum mismatch, no
-#        SHA-256 tool, no sudo where one is needed, a failed install, or
+#        SHA-256 tool, no sudo where one is needed, a failure creating
+#        DASEL_INSTALL_DIR, a failed install, or
 #        PATH resolving `dasel` to another file, named beside
 #        DASEL_INSTALL_DIR/dasel
 
@@ -113,6 +118,39 @@ assert_path_resolves() {
   fi
 }
 
+# The nearest path at or above $1 that exists. A relative path with no
+# existing component resolves to `.`.
+nearest_existing() {
+  local path="$1"
+  while [ ! -e "$path" ]; do
+    case "$path" in
+      */*)
+        path="${path%/*}"
+        path="${path:-/}"
+        ;;
+      *) path=. ;;
+    esac
+  done
+  printf '%s\n' "$path"
+}
+
+# Runs the command after $1 directly when the caller is root or can write
+# the directory $1, and through sudo otherwise, returning the command's
+# status. It calls `fatal` when sudo is needed and not on PATH, so a
+# caller runs it outside any command substitution for that exit to end
+# the script.
+as_writer_of() {
+  local dir="$1"
+  shift
+  if [ "$(id -u)" = "0" ] || [ -w "$dir" ]; then
+    "$@"
+  else
+    command -v sudo > /dev/null 2>&1 \
+      || fatal "$dir is not writable and sudo is not on PATH."
+    sudo "$@"
+  fi
+}
+
 main() {
   local install_dir="${DASEL_INSTALL_DIR:-/usr/local/bin}"
   local target="$install_dir/dasel"
@@ -155,15 +193,14 @@ main() {
     fatal "checksum mismatch for $asset: expected $want, got $got. Nothing was installed."
   fi
 
-  if [ "$(id -u)" = "0" ] || [ -w "$install_dir" ]; then
-    install -m 0755 "$tmp/dasel" "$target" \
-      || fatal "installing dasel into $install_dir failed."
-  else
-    command -v sudo > /dev/null 2>&1 \
-      || fatal "$install_dir is not writable and sudo is not on PATH."
-    sudo install -m 0755 "$tmp/dasel" "$target" \
-      || fatal "installing dasel into $install_dir through sudo failed."
+  if [ ! -d "$install_dir" ]; then
+    local ancestor
+    ancestor="$(nearest_existing "$install_dir")"
+    as_writer_of "$ancestor" mkdir -p "$install_dir" \
+      || fatal "creating $install_dir failed."
   fi
+  as_writer_of "$install_dir" install -m 0755 "$tmp/dasel" "$target" \
+    || fatal "installing dasel into $install_dir failed."
   echo "Installed dasel $DASEL_VERSION at $target."
   assert_path_resolves "$target"
 }
