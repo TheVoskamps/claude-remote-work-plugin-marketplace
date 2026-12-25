@@ -5,9 +5,13 @@
 # Self-test for .github/scripts/install-dasel.sh. Runs the installer with
 # a PATH holding only stubs and the few real tools it needs (mktemp, rm),
 # so it makes no network request and installs nothing outside a temp
-# dir. The stubs are uname, id, curl, sha256sum, shasum, sudo, install
-# and dasel; curl, sha256sum, shasum, sudo and install record their
-# arguments to a per-case log.
+# dir. The stubs are uname, id, curl, sha256sum, shasum, sudo, install,
+# mkdir and dasel; curl, sha256sum, shasum, sudo, install and mkdir
+# record their arguments to a per-case log.
+#
+# An unwritable directory is one with mode 0555, which a real root
+# writes regardless, so the cases marked (*) below need a non-root
+# caller and are skipped when the test runs as root.
 #
 # Cases:
 #   (a) linux/amd64, writable dir, no     -- downloads the v3.12.1 asset
@@ -35,9 +39,20 @@
 #   (j) neither sha256sum nor shasum      -- fail, nothing installed
 #   (k) DASEL_INSTALL_DIR unset           -- targets /usr/local/bin
 #   (l) root, unwritable dir              -- installs without sudo
-#   (m) not root, unwritable dir          -- installs through sudo
-#   (n) not root, unwritable dir, no sudo -- fail, nothing installed
+#   (m) not root, unwritable dir (*)      -- installs through sudo
+#   (n) not root, unwritable dir, no      -- fail, nothing installed
+#       sudo (*)
 #   (o) DASEL_VERSION in the environment  -- still downloads v3.12.1
+#   (t) missing dir, writable parent      -- creates it with parents, no
+#                                            sudo, installs, exit 0
+#   (x) missing relative dir, run from a  -- creates it, no sudo, installs,
+#       writable dir                         exit 0
+#   (u) not root, missing dir, unwritable -- creates it and installs, each
+#       ancestor (*)                         through sudo
+#   (v) root, missing dir, unwritable     -- creates it and installs, no
+#       ancestor                             sudo
+#   (w) not root, missing dir, unwritable -- fail, nothing created or
+#       ancestor, no sudo (*)                installed
 #
 # Exit codes:
 #   0 -- all cases pass
@@ -68,6 +83,7 @@ SHA_DARWIN_ARM64="ff8bd90d7020fc265a36fa1db196b9fe2605fe3409c1bcc6e6c7b739f77699
 REAL_MKTEMP="$(command -v mktemp)"
 REAL_RM="$(command -v rm)"
 REAL_INSTALL="$(command -v install)"
+REAL_MKDIR="$(command -v mkdir)"
 
 # Every stub, one file each. A case's bin dir links the ones it wants.
 STUBS="$TMP/stubs"
@@ -117,13 +133,19 @@ cat > "$STUBS/sudo" <<EOF
 echo "sudo \$*" >> "\$STUB_CALLS"
 EOF
 
-# Runs the real install only when STUB_INSTALL_REAL is set, so a case
-# whose destination lies outside the temp dir records the call and
-# writes nothing.
+# install and mkdir run the real tool only when STUB_INSTALL_REAL is
+# set, so a case whose destination lies outside the temp dir, or inside
+# an unwritable one, records the call and writes nothing.
 cat > "$STUBS/install" <<EOF
 #!$BASH
 echo "install \$*" >> "\$STUB_CALLS"
 [ -z "\${STUB_INSTALL_REAL:-}" ] || exec "$REAL_INSTALL" "\$@"
+EOF
+
+cat > "$STUBS/mkdir" <<EOF
+#!$BASH
+echo "mkdir \$*" >> "\$STUB_CALLS"
+[ -z "\${STUB_INSTALL_REAL:-}" ] || exec "$REAL_MKDIR" "\$@"
 EOF
 
 cat > "$STUBS/dasel" <<EOF
@@ -143,6 +165,16 @@ bad() {
   echo "FAIL [$1] $2"
 }
 
+if [ "$(id -u)" = "0" ]; then
+  AS_ROOT=1
+else
+  AS_ROOT=
+fi
+
+skip_as_root() {
+  echo "SKIP [$1] needs a non-root caller; the test runs as root"
+}
+
 # A bin dir holding mktemp, rm and the named stubs, and nothing else.
 new_bin() {
   local dir="$1" stub
@@ -155,7 +187,7 @@ new_bin() {
   done
 }
 
-DEFAULT_STUBS=(uname id curl sha256sum shasum sudo install)
+DEFAULT_STUBS=(uname id curl sha256sum shasum sudo install mkdir)
 
 # Run the installer for case `$1` with the bin dir `$2`. Every further
 # argument is a NAME=value added to the installer's environment, which
@@ -182,11 +214,13 @@ run_install() {
   RUN_CALLS="$(cat "$case_dir/calls.log")"
 }
 
-# Creates a fresh case dir holding the writable install dir `dest`, and
-# prints its path. `new_bin` adds the case's `bin`.
+# Creates a fresh case dir holding the writable install dir `dest` and
+# the empty unwritable dir `locked`, and prints its path. `new_bin` adds
+# the case's `bin`.
 new_case() {
   local dir="$TMP/case-$1"
-  mkdir -p "$dir/dest"
+  mkdir -p "$dir/dest" "$dir/locked"
+  chmod 0555 "$dir/locked"
   printf '%s' "$dir"
 }
 
@@ -397,7 +431,7 @@ expect_no_match "h: checksum mismatch" "$RUN_CALLS" "sudo "
 # (i) no sha256sum: shasum -a 256
 # ---------------------------------------------------------------
 C="$(new_case i)"
-new_bin "$C/bin" uname id curl shasum sudo install
+new_bin "$C/bin" uname id curl shasum sudo install mkdir
 run_install "$C" "$C/bin" DASEL_INSTALL_DIR="$C/dest"
 expect_status "i: shasum fallback" 0 "$RUN_STATUS"
 expect_match "i: shasum fallback" "$RUN_CALLS" "shasum -a 256 "
@@ -408,7 +442,7 @@ expect_installed "i: shasum fallback" "$C/dest/dasel"
 # (j) neither sha256sum nor shasum
 # ---------------------------------------------------------------
 C="$(new_case j)"
-new_bin "$C/bin" uname id curl sudo install
+new_bin "$C/bin" uname id curl sudo install mkdir
 run_install "$C" "$C/bin" DASEL_INSTALL_DIR="$C/dest"
 expect_status "j: no hasher" 1 "$RUN_STATUS"
 expect_match "j: no hasher" "$RUN_LOG" "neither sha256sum nor shasum"
@@ -434,35 +468,44 @@ case "$RUN_LOG" in
 esac
 
 # ---------------------------------------------------------------
-# (l) root, unwritable dir: no sudo. A missing dir is unwritable even
-#     to a real root, so the case holds wherever the test runs.
+# (l) root, unwritable dir: no sudo
 # ---------------------------------------------------------------
 C="$(new_case l)"
 new_bin "$C/bin" "${DEFAULT_STUBS[@]}"
-run_install "$C" "$C/bin" DASEL_INSTALL_DIR="$C/missing" STUB_UID=0 STUB_INSTALL_REAL=
+run_install "$C" "$C/bin" DASEL_INSTALL_DIR="$C/locked" STUB_UID=0 STUB_INSTALL_REAL=
 expect_status "l: root" 0 "$RUN_STATUS"
 expect_match "l: root" "$RUN_CALLS" "install -m 0755 "
 expect_no_match "l: root" "$RUN_CALLS" "sudo "
+expect_no_match "l: root" "$RUN_CALLS" "mkdir "
 
 # ---------------------------------------------------------------
 # (m) not root, unwritable dir: sudo
 # ---------------------------------------------------------------
-C="$(new_case m)"
-new_bin "$C/bin" "${DEFAULT_STUBS[@]}"
-run_install "$C" "$C/bin" DASEL_INSTALL_DIR="$C/missing" STUB_INSTALL_REAL=
-expect_status "m: sudo" 0 "$RUN_STATUS"
-expect_match "m: sudo" "$RUN_CALLS" "sudo install -m 0755 "
-expect_match "m: sudo" "$RUN_CALLS" "/dasel $C/missing/dasel"
+if [ -n "$AS_ROOT" ]; then
+  skip_as_root "m: sudo"
+else
+  C="$(new_case m)"
+  new_bin "$C/bin" "${DEFAULT_STUBS[@]}"
+  run_install "$C" "$C/bin" DASEL_INSTALL_DIR="$C/locked" STUB_INSTALL_REAL=
+  expect_status "m: sudo" 0 "$RUN_STATUS"
+  expect_match "m: sudo" "$RUN_CALLS" "sudo install -m 0755 "
+  expect_match "m: sudo" "$RUN_CALLS" "/dasel $C/locked/dasel"
+  expect_no_match "m: sudo" "$RUN_CALLS" "mkdir "
+fi
 
 # ---------------------------------------------------------------
 # (n) not root, unwritable dir, no sudo
 # ---------------------------------------------------------------
-C="$(new_case n)"
-new_bin "$C/bin" uname id curl sha256sum shasum install
-run_install "$C" "$C/bin" DASEL_INSTALL_DIR="$C/missing" STUB_INSTALL_REAL=
-expect_status "n: no sudo" 1 "$RUN_STATUS"
-expect_match "n: no sudo" "$RUN_LOG" "sudo is not on PATH"
-expect_nothing_installed "n: no sudo" "$C/missing"
+if [ -n "$AS_ROOT" ]; then
+  skip_as_root "n: no sudo"
+else
+  C="$(new_case n)"
+  new_bin "$C/bin" uname id curl sha256sum shasum install mkdir
+  run_install "$C" "$C/bin" DASEL_INSTALL_DIR="$C/locked" STUB_INSTALL_REAL=
+  expect_status "n: no sudo" 1 "$RUN_STATUS"
+  expect_match "n: no sudo" "$RUN_LOG" "$C/locked is not writable and sudo is not on PATH"
+  expect_nothing_installed "n: no sudo" "$C/locked"
+fi
 
 # ---------------------------------------------------------------
 # (o) DASEL_VERSION in the environment changes nothing
@@ -473,6 +516,73 @@ run_install "$C" "$C/bin" DASEL_INSTALL_DIR="$C/dest" DASEL_VERSION=9.9.9
 expect_status "o: DASEL_VERSION ignored" 0 "$RUN_STATUS"
 expect_match "o: DASEL_VERSION ignored" "$RUN_CALLS" "$RELEASE_URL/dasel_linux_amd64"
 expect_no_match "o: DASEL_VERSION ignored" "$RUN_CALLS" "9.9.9"
+
+# ---------------------------------------------------------------
+# (t) missing dir under a writable parent: created without sudo
+# ---------------------------------------------------------------
+C="$(new_case t)"
+new_bin "$C/bin" "${DEFAULT_STUBS[@]}"
+run_install "$C" "$C/bin" DASEL_INSTALL_DIR="$C/dest/fresh/bin"
+expect_status "t: missing dir" 0 "$RUN_STATUS"
+expect_match "t: missing dir" "$RUN_CALLS" "mkdir -p $C/dest/fresh/bin"
+expect_no_match "t: missing dir" "$RUN_CALLS" "sudo "
+expect_installed "t: missing dir" "$C/dest/fresh/bin/dasel"
+
+# ---------------------------------------------------------------
+# (x) missing relative dir with no existing component, run from a
+#     writable dir: created without sudo
+# ---------------------------------------------------------------
+C="$(new_case x)"
+new_bin "$C/bin" "${DEFAULT_STUBS[@]}"
+cd "$C/dest" || exit 1
+run_install "$C" "$C/bin" DASEL_INSTALL_DIR=fresh/bin
+cd - > /dev/null || exit 1
+expect_status "x: missing relative dir" 0 "$RUN_STATUS"
+expect_match "x: missing relative dir" "$RUN_CALLS" "mkdir -p fresh/bin"
+expect_no_match "x: missing relative dir" "$RUN_CALLS" "sudo "
+expect_installed "x: missing relative dir" "$C/dest/fresh/bin/dasel"
+
+# ---------------------------------------------------------------
+# (u) not root, missing dir under an unwritable ancestor: sudo
+# ---------------------------------------------------------------
+if [ -n "$AS_ROOT" ]; then
+  skip_as_root "u: missing dir, sudo"
+else
+  C="$(new_case u)"
+  new_bin "$C/bin" "${DEFAULT_STUBS[@]}"
+  run_install "$C" "$C/bin" DASEL_INSTALL_DIR="$C/locked/fresh/bin" STUB_INSTALL_REAL=
+  expect_status "u: missing dir, sudo" 0 "$RUN_STATUS"
+  expect_match "u: missing dir, sudo" "$RUN_CALLS" "sudo mkdir -p $C/locked/fresh/bin"
+  expect_match "u: missing dir, sudo" "$RUN_CALLS" "sudo install -m 0755 "
+  expect_match "u: missing dir, sudo" "$RUN_CALLS" "/dasel $C/locked/fresh/bin/dasel"
+fi
+
+# ---------------------------------------------------------------
+# (v) root, missing dir under an unwritable ancestor: no sudo
+# ---------------------------------------------------------------
+C="$(new_case v)"
+new_bin "$C/bin" "${DEFAULT_STUBS[@]}"
+run_install "$C" "$C/bin" DASEL_INSTALL_DIR="$C/locked/fresh/bin" STUB_UID=0 \
+  STUB_INSTALL_REAL=
+expect_status "v: root, missing dir" 0 "$RUN_STATUS"
+expect_match "v: root, missing dir" "$RUN_CALLS" "mkdir -p $C/locked/fresh/bin"
+expect_match "v: root, missing dir" "$RUN_CALLS" "install -m 0755 "
+expect_no_match "v: root, missing dir" "$RUN_CALLS" "sudo "
+
+# ---------------------------------------------------------------
+# (w) not root, missing dir under an unwritable ancestor, no sudo
+# ---------------------------------------------------------------
+if [ -n "$AS_ROOT" ]; then
+  skip_as_root "w: missing dir, no sudo"
+else
+  C="$(new_case w)"
+  new_bin "$C/bin" uname id curl sha256sum shasum install mkdir
+  run_install "$C" "$C/bin" DASEL_INSTALL_DIR="$C/locked/fresh/bin"
+  expect_status "w: missing dir, no sudo" 1 "$RUN_STATUS"
+  expect_match "w: missing dir, no sudo" "$RUN_LOG" "$C/locked is not writable and sudo is not on PATH"
+  expect_no_match "w: missing dir, no sudo" "$RUN_CALLS" "mkdir "
+  expect_nothing_installed "w: missing dir, no sudo" "$C/locked/fresh/bin"
+fi
 
 # ---------------------------------------------------------------
 # Summary
