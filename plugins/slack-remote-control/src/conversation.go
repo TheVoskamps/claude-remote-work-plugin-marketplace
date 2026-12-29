@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Texts that a session's thread shows.
@@ -85,6 +86,7 @@ type currentSession struct {
 	turnOpen bool
 	stream   *threadStream // set by listen, cleared by stopListening
 	held     []personReply
+	owed     int // the answers to delivered replies that are still to come
 
 	// Each is a time as in the ts of a message, though no message need have it, and
 	// is empty until the session has a thread.
@@ -173,12 +175,14 @@ func (c *conversation) post(call hookCall) []string {
 			c.rewritePrompt(request, "Answered at the terminal: "+request.tool)
 		}
 		c.pending = nil
+		// A turn that leaves work running can say no more than that the answer is to come.
+		c.owed = max(c.owed-1, 0)
 	}
 	return c.takeLines()
 }
 
 func (c *conversation) postTurn(text string, running int) {
-	if strings.TrimSpace(text) == "" || c.relayLevel() == relayDecisions && !c.settings.holdsDecision(text) {
+	if strings.TrimSpace(text) == "" || !c.relays(text) {
 		return
 	}
 	text = toMrkdwn(text)
@@ -190,6 +194,23 @@ func (c *conversation) postTurn(text string, running int) {
 			return
 		}
 	}
+}
+
+// relays reports whether the relay level lets a turn with the text reach the
+// thread.
+func (c *conversation) relays(text string) bool {
+	return c.relayLevel() == relayTurns || c.owed > 0 || endsOnQuestion(text) || c.settings.holdsDecision(text)
+}
+
+// endsOnQuestion reports whether the last line of a text that is not blank ends
+// with a question mark, not counting the spaces, quotation marks, closing brackets
+// and Markdown marks after it.
+func endsOnQuestion(text string) bool {
+	text = strings.TrimSpace(text)
+	line := text[strings.LastIndex(text, "\n")+1:]
+	return strings.HasSuffix(strings.TrimRightFunc(line, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.In(r, unicode.Pe, unicode.Pi, unicode.Pf) || strings.ContainsRune("\"'*_~`", r)
+	}), "?")
 }
 
 func (c *conversation) relayLevel() string {
@@ -805,6 +826,7 @@ func (c *conversation) deliver(reply personReply) {
 		"content": unescapeMrkdwn(reply.Text),
 		"meta":    map[string]string{"user": reply.User, "ts": reply.TS},
 	})
+	c.owed++
 	c.settle(reply.TS)
 	session := c.id
 	time.AfterFunc(deliveryWait, func() {

@@ -233,13 +233,14 @@ var tools = []map[string]any{
 	{
 		"name": relayTool,
 		"description": "Set which turns of this session are posted in its Slack thread. Use it when the person asks for all turns, " +
-			"or only those that hold a decision.",
+			"or only those that ask them something or answer their reply in the thread.",
 		"inputSchema": map[string]any{
 			"type": "object",
 			"properties": map[string]any{"level": map[string]any{
-				"type":        "string",
-				"enum":        []string{relayTurns, relayDecisions},
-				"description": relayTurns + " posts every turn, and " + relayDecisions + " only the turns that hold a decision.",
+				"type": "string",
+				"enum": []string{relayTurns, relayDecisions},
+				"description": relayTurns + " posts every turn, and " + relayDecisions + " only the turns that ask the person something " +
+					"or answer their reply in the thread.",
 			}},
 			"required": []string{"level"},
 		},

@@ -453,17 +453,68 @@ func TestRelayLevels(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			w := conversing(t)
-			w.config(test.top + "routes:\n  repo:h/o/C1: " + strings.TrimSuffix(approvedRoute("T1", "C1"), "}") + test.route + "}\n")
+			w.config(test.top + "decision-patterns: ['^Choose:']\nroutes:\n  repo:h/o/C1: " + strings.TrimSuffix(approvedRoute("T1", "C1"), "}") + test.route + "}\n")
 			c := w.remote("C1")
-			silent(t, c.post("s1", "Chat.", "[]"))
-			silent(t, c.post("s1", "So:\n## Decision 3\nShip?", "[]"))
-			want := []string{"So:\n*Decision 3*\nShip?"}
+			silent(t, c.post("s1", "Why?\nBecause.", "[]"))
+			silent(t, c.post("s1", "So:\n**Ship?**", "[]"))
+			silent(t, c.post("s1", "Choose: a or b.\nI wait.", "[]"))
+			want := []string{"So:\n*Ship?*", "Choose: a or b.\nI wait."}
 			if test.all {
-				want = append([]string{"Chat."}, want...)
+				want = append([]string{"Why?\nBecause."}, want...)
 			}
 			w.holds(w.roots(1)[0].posted, want...)
 		})
 	}
+}
+
+func TestAnswersAreRelayed(t *testing.T) {
+	t.Parallel()
+	w := conversing(t)
+	w.config("relay: decisions\n" + w.readConfig())
+	c := w.remote("C1")
+	silent(t, c.post("s1", "Chat 1.", "[]"))
+	thread := w.roots(1)[0].posted
+
+	// An answer that takes several turns.
+	w.answers("C1", thread, "one")
+	c.gets("one")
+	silent(t, c.sync("s1", ""))
+	silent(t, c.post("s1", "Looking.", `[{"id":"a"}]`))
+	silent(t, c.post("s1", "Found it.", "[]"))
+	silent(t, c.post("s1", "Chat 2.", "[]"))
+	want := []string{"Looking.\n_Still working: 1 in the background._", "Found it."}
+	w.holds(thread, want...)
+
+	// The turn that holds the replies answers none of them.
+	silent(t, c.sync("s1", ""))
+	w.answers("C1", thread, "two")
+	w.answers("C1", thread, "three")
+	want = append(want, heldText, heldText)
+	w.holds(thread, want...)
+	silent(t, c.post("s1", "Chat 3.", "[]"))
+	c.gets("two", "three")
+	silent(t, c.sync("s1", ""))
+	silent(t, c.post("s1", "Two.", "[]"))
+	silent(t, c.post("s1", "Three.", "[]"))
+	silent(t, c.post("s1", "Chat 4.", "[]"))
+	want = append(want, "Two.", "Three.")
+	w.holds(thread, want...)
+
+	// A turn without a text pays too.
+	w.answers("C1", thread, "four")
+	c.gets("four")
+	silent(t, c.sync("s1", ""))
+	silent(t, c.post("s1", "", "[]"))
+	silent(t, c.post("s1", "Chat 5.", "[]"))
+	w.holds(thread, want...)
+
+	w.answers("C1", thread, "five")
+	c.gets("five")
+	silent(t, c.sync("s1", ""))
+	c.signal(syscall.SIGTERM)
+	c.exits(0)
+	silent(t, w.remote("C1").post("s1", "Chat 6.", "[]"))
+	w.holds(thread, append(want, endedText, resumedText)...)
 }
 
 func TestSetRelay(t *testing.T) {
@@ -495,8 +546,8 @@ func TestSetRelay(t *testing.T) {
 
 	again := w.remote("C1")
 	silent(t, again.post("s1", "chat", "[]"))
-	silent(t, again.post("s1", "Decision 1", "[]"))
-	w.holds(first, "Relay: decisions.", `Permission requested: Bash. Reply "yes abcde" or "no abcde".`, endedText, resumedText, "Decision 1")
+	silent(t, again.post("s1", "Ship?", "[]"))
+	w.holds(first, "Relay: decisions.", `Permission requested: Bash. Reply "yes abcde" or "no abcde".`, endedText, resumedText, "Ship?")
 	w.holds(second, "chat")
 
 	// Before a call has named the session there is no thread to tell.
@@ -534,8 +585,8 @@ func TestSetRelayWithoutAThread(t *testing.T) {
 			w.config(approved)
 			again := w.remote("C1")
 			silent(t, again.post("s1", "chat", "[]"))
-			silent(t, again.post("s1", "Decision 1", "[]"))
-			w.holds(w.roots(1)[0].posted, "Relay: decisions.", "Decision 1")
+			silent(t, again.post("s1", "Ship?", "[]"))
+			w.holds(w.roots(1)[0].posted, "Relay: decisions.", "Ship?")
 		})
 	}
 }
