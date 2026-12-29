@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0
+
+- Changed: the relay level `decisions` now posts a turn that ends on a
+  question, and every turn while an answer to a reply from the thread
+  is owed. A turn ends on a question when its last line that is not
+  blank ends with a question mark. Each reply handed to Claude Code
+  owes one answer, and a turn that ends with no background work running
+  pays one.
+- Changed: `decision-patterns` is now empty unless `config.yml` sets
+  it, where it was the one pattern `^(## )?Decision [0-9]+$`. For the
+  questions of an sdlc version that still prints that header, put the
+  pattern in `decision-patterns`:
+
+  ```yaml
+  decision-patterns:
+    - '^(## )?Decision [0-9]+$'
+  ```
+
 ## 0.4.0
 
 - Added: a session's conversation and permission prompts now run in a
