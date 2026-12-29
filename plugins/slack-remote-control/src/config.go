@@ -39,7 +39,7 @@ const (
 // The relay levels, which say which turns reach a session's thread.
 const (
 	relayTurns     = "turns"
-	relayDecisions = "decisions" // the turns that hold a decision
+	relayDecisions = "decisions" // the turns that ask the person something or answer their reply in the thread
 )
 
 func isRelayLevel(text string) bool { return text == relayTurns || text == relayDecisions }
@@ -85,8 +85,6 @@ type config struct {
 	routes           map[string]route // keyed by the lower-case route key
 }
 
-var defaultDecisionPattern = regexp.MustCompile(`^(## )?Decision [0-9]+$`)
-
 var routeKeyPattern = regexp.MustCompile(`^(repo:[^/\s]+/[^/\s]+/[^/\s]+|org:[^/\s]+/[^/\s]+)$`)
 
 // loadConfig reads config.yml. A missing file is a config with no routes.
@@ -113,8 +111,7 @@ func parseConfig(data []byte) (*config, error) {
 		return nil, err
 	}
 	parsed := &config{
-		idleTimeout: defaultIdleTimeout, olderClients: defaultOlderClients, relay: relayTurns,
-		decisionPatterns: []*regexp.Regexp{defaultDecisionPattern}, routes: map[string]route{},
+		idleTimeout: defaultIdleTimeout, olderClients: defaultOlderClients, relay: relayTurns, routes: map[string]route{},
 	}
 	for _, entry := range entries {
 		switch entry.key {

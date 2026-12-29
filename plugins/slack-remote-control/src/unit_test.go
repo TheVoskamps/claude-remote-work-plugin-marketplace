@@ -77,13 +77,10 @@ func TestHoldsDecision(t *testing.T) {
 		config, text string
 		want         bool
 	}{
-		{"", "Before.\nDecision 3\nAfter.", true},
-		{"", "## Decision 12\r\n", true},
-		{"", "Decision 3: x", false},
-		{"", "The Decision 3", false},
-		{"", "Decision\n3", false},
+		{"", "## Decision 3", false},
 		{own, "Decision 3", false},
 		{own, "a\nChoose: b", true},
+		{own, "Ship it now?\r\n", true},
 		{own, "Ship it now?\nor not", true},
 		{own, "Choose\n:", false},
 		{"decision-patterns: []", "Decision 3", false},
@@ -94,6 +91,26 @@ func TestHoldsDecision(t *testing.T) {
 		}
 		if got := parsed.holdsDecision(test.text); got != test.want {
 			t.Errorf("with %q the text %q holds a decision: %t", test.config, test.text, got)
+		}
+	}
+}
+
+func TestEndsOnQuestion(t *testing.T) {
+	for text, want := range map[string]bool{
+		"So:\nMerge it?":        true,
+		"Merge it? \r\n \n\t\n": true,
+		"**Merge it?**":         true,
+		"_~~`Merge it?`~~_ ":    true,
+		"(\"Merge [it?]\")":     true,
+		"“Merge ‘it?’”":         true,
+		"Merge it?\nI wait.":    false,
+		"Merge it?\n**":         false,
+		"Merge it? Yes.":        false,
+		"Merge it?!":            false,
+		"":                      false,
+	} {
+		if got := endsOnQuestion(text); got != want {
+			t.Errorf("the text %q ends on a question: %t", text, got)
 		}
 	}
 }

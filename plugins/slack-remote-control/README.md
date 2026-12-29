@@ -105,7 +105,7 @@ older-clients: 2
 thread-prefix: laptop
 relay: turns
 decision-patterns:
-  - '^(## )?Decision [0-9]+$'
+  - '^Your call:'
 routes:
   repo:github.com/thevoskamps/claude-remote-work-plugin-marketplace:
     workspace: T0XXXXXXX  # thevoskamps
@@ -367,7 +367,10 @@ The relay level decides which turns reach the thread:
 
 - `turns` posts what Claude ends every turn with. It is the level when
   nothing sets one.
-- `decisions` posts only the turns that hold a decision.
+- `decisions` posts a turn only when any of these holds:
+  - the turn ends on a question;
+  - an answer to a reply from the thread is owed;
+  - one of the turn's lines matches a pattern in `decision-patterns`.
 
 Permission prompts and the lines about the session itself are posted
 under both.
@@ -380,12 +383,51 @@ it, at the terminal or in the thread. The session's level applies over
 both, the thread shows it as `Relay: decisions.`, and a resumed session
 keeps it.
 
-`decision-patterns`, at the top level of `config.yml`, says what a
-decision is: a list of regular expressions in Go's RE2 syntax, which
-has no lookaround. A turn holds a decision when any pattern matches any
-one line of its text. Unset, the list is the one pattern
-`^(## )?Decision [0-9]+$`, which matches a line such as `Decision 3` or
-`## Decision 3`. A list in the file replaces it.
+#### A turn that ends on a question
+
+A turn ends on a question when its last line that is not blank ends
+with a question mark. Spaces, quotation marks, closing brackets and
+Markdown's `*`, `_`, `~` and backticks after the question mark do not
+count, so `**Merge it?**` ends on a question.
+
+Only the end of the turn counts: a session that waits on a person ends
+with what it asks, and a question mark earlier in the text is often no
+question to the person.
+
+#### The answer to a reply
+
+Each reply from the thread that is handed to Claude Code owes one
+answer, and a turn that ends with no background work running pays one.
+While an answer is owed, every turn is posted, the one that pays the
+last included.
+
+- A turn that leaves background work running pays nothing. Claude can
+  start background work to answer, and that turn then says only that it
+  is working on it, while a later turn has the answer.
+- Each reply owes an answer of its own, since two replies that were
+  held can take two turns.
+- Who or what started a turn makes no difference, and neither does
+  whether the turn could be posted: posting a turn too many costs less
+  than telling them apart. So background work that never ends, such as
+  a server, keeps every turn posted after a reply.
+- A resumed session starts with no answer owed.
+
+#### The patterns
+
+`decision-patterns`, at the top level of `config.yml`, is for turns
+that wait on a person and do not end on a question mark. It is a list
+of regular expressions in Go's RE2 syntax, which has no lookaround, and
+a turn is posted when any pattern matches any one line of its text. The
+list is empty unless `config.yml` sets it.
+
+A version of the sdlc plugin that prints a header such as `Decision 3`
+or `## Decision 3` over each of its questions needs this pattern for
+those questions to be posted:
+
+```yaml
+decision-patterns:
+  - '^(## )?Decision [0-9]+$'
+```
 
 ### Answering in the thread
 
