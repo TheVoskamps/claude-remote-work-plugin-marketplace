@@ -2,9 +2,11 @@
 
 Routes a repository, or all of an organization's repositories, to a
 Slack channel, and holds a Claude Code session's conversation in a
-thread of that channel: what Claude ends each turn with, the replies
-people make, and the tool-use permission prompts. A command can also
-post to the channel from a checkout and wait for a reply.
+thread of that channel: what Claude ends a turn with, for the turns
+that ask or answer a person unless the session is set to post every
+turn; the replies people make; and the tool-use permission prompts. A
+command can also post to the channel from a checkout and wait for a
+reply.
 
 ## Requirements
 
