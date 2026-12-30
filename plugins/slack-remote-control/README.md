@@ -2,9 +2,11 @@
 
 Routes a repository, or all of an organization's repositories, to a
 Slack channel, and holds a Claude Code session's conversation in a
-thread of that channel: what Claude ends each turn with, the replies
-people make, and the tool-use permission prompts. A command can also
-post to the channel from a checkout and wait for a reply.
+thread of that channel: what Claude ends a turn with, for the turns
+that ask something or answer a reply from the thread unless the session
+is set to post every turn; the replies people make; and the tool-use
+permission prompts. A command can also post to the channel from a
+checkout and wait for a reply.
 
 ## Requirements
 
@@ -352,8 +354,9 @@ It tells one machine's threads from another's in a shared channel.
 
 The thread then holds:
 
-- What Claude ends each turn with, in Slack's formatting. A long text
-  arrives as several messages. One that ends with
+- What Claude ends a turn with, for each turn the relay level posts, in
+  Slack's formatting. A long text arrives as several messages. One that
+  ends with
   `Still working: 2 in the background.` comes from a turn that left
   work running.
 - The replies people make.
@@ -363,10 +366,10 @@ The thread then holds:
 
 ### Which turns are posted
 
-The relay level decides which turns reach the thread:
+The relay level decides which turns reach the thread. It is `decisions`
+when nothing sets one.
 
-- `turns` posts what Claude ends every turn with. It is the level when
-  nothing sets one.
+- `turns` posts what Claude ends every turn with.
 - `decisions` posts a turn only when any of these holds:
   - the turn ends on a question;
   - an answer to a reply from the thread is owed;
@@ -375,9 +378,9 @@ The relay level decides which turns reach the thread:
 Permission prompts and the lines about the session itself are posted
 under both.
 
-Set the level in `config.yml` with `relay` at the top level, and for
-one route with `relay` in that route, which applies over the top-level
-one. Set it for one session with
+Set the level in `config.yml` with `relay` at the top level, where
+`relay: turns` posts every turn, and for one route with `relay` in that
+route, which applies over the top-level one. Set it for one session with
 `/slack-remote-control:slack-relay decisions`, or by asking Claude for
 it, at the terminal or in the thread. The session's level applies over
 both, the thread shows it as `Relay: decisions.`, and a resumed session
@@ -420,14 +423,18 @@ of regular expressions in Go's RE2 syntax, which has no lookaround, and
 a turn is posted when any pattern matches any one line of its text. The
 list is empty unless `config.yml` sets it.
 
-A version of the sdlc plugin that prints a header such as `Decision 3`
-or `## Decision 3` over each of its questions needs this pattern for
-those questions to be posted:
+Version 0.129.0 and earlier of the sdlc plugin can end a decision on a
+line without a question mark, under a header such as `Decision 3` or
+`## Decision 3`. They need this pattern in `decision-patterns` for
+their decisions to be posted at the level `decisions`:
 
 ```yaml
 decision-patterns:
   - '^(## )?Decision [0-9]+$'
 ```
+
+Version 0.130.0 and later of sdlc end a turn that asks something on a
+question mark, and need no pattern.
 
 ### Answering in the thread
 
@@ -440,10 +447,10 @@ it in a turn of its own.
 
 A reply made while Claude is working is held until the turn ends: the
 thread shows `Held until the current turn ends.`, and the held replies
-are delivered in the order they were made, after the turn's own text is
-posted. Only an idle session starts a turn for a reply, and that turn
-is how the plugin knows Claude Code took the reply, so one handed over
-during a turn would go unconfirmed.
+are delivered in the order they were made, after the turn's own text
+when that turn is posted. Only an idle session starts a turn for a
+reply, and that turn is how the plugin knows Claude Code took the
+reply, so one handed over during a turn would go unconfirmed.
 
 This warning means that Claude Code started no turn within 10 seconds
 of a reply, which happens in a session started without the flag:

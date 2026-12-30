@@ -22,8 +22,9 @@ import (
 
 const workDir = "/work/demo"
 
-// conversing returns a world whose hub serves C1 and C2 of workspace T1. More
-// settings are pairs of a variable's name and value.
+// conversing returns a world whose hub serves C1 and C2 of workspace T1, and
+// whose config.yml has every turn posted. More settings are pairs of a
+// variable's name and value.
 func conversing(t *testing.T, settings ...string) *world {
 	t.Helper()
 	w := newWorld(t)
@@ -31,6 +32,7 @@ func conversing(t *testing.T, settings ...string) *world {
 		w.set(settings[i], settings[i+1])
 	}
 	w.routed("T1", goodPair("T1"), "5m", "C1", "C2")
+	w.config("relay: turns\n" + w.readConfig())
 	return w
 }
 
@@ -442,26 +444,35 @@ func TestSessionThread(t *testing.T) {
 func TestRelayLevels(t *testing.T) {
 	t.Parallel()
 	for name, test := range map[string]struct {
-		top, route string
-		all        bool
+		top, route, session string
+		all                 bool
 	}{
-		"default":        {"", "", true},
-		"top":            {"relay: decisions\n", "", false},
-		"route over top": {"relay: decisions\n", ", relay: turns", true},
-		"route":          {"", ", relay: decisions", false},
+		"default":            {"", "", "", false},
+		"top":                {"relay: turns\n", "", "", true},
+		"route":              {"", ", relay: turns", "", true},
+		"route over top":     {"relay: turns\n", ", relay: decisions", "", false},
+		"session":            {"", "", relayTurns, true},
+		"session over route": {"relay: turns\n", ", relay: turns", relayDecisions, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			w := conversing(t)
 			w.config(test.top + "decision-patterns: ['^Choose:']\nroutes:\n  repo:h/o/C1: " + strings.TrimSuffix(approvedRoute("T1", "C1"), "}") + test.route + "}\n")
 			c := w.remote("C1")
+			var want []string
+			if test.session != "" {
+				if text, failed := c.tool(relayTool, map[string]string{"level": test.session})(); failed {
+					t.Errorf("set_relay returns %q", text)
+				}
+				want = append(want, "Relay: "+test.session+".")
+			}
 			silent(t, c.post("s1", "Why?\nBecause.", "[]"))
 			silent(t, c.post("s1", "So:\n**Ship?**", "[]"))
 			silent(t, c.post("s1", "Choose: a or b.\nI wait.", "[]"))
-			want := []string{"So:\n*Ship?*", "Choose: a or b.\nI wait."}
 			if test.all {
-				want = append([]string{"Why?\nBecause."}, want...)
+				want = append(want, "Why?\nBecause.")
 			}
+			want = append(want, "So:\n*Ship?*", "Choose: a or b.\nI wait.")
 			w.holds(w.roots(1)[0].posted, want...)
 		})
 	}
@@ -470,7 +481,7 @@ func TestRelayLevels(t *testing.T) {
 func TestAnswersAreRelayed(t *testing.T) {
 	t.Parallel()
 	w := conversing(t)
-	w.config("relay: decisions\n" + w.readConfig())
+	w.config("routes:\n  repo:h/o/C1: " + approvedRoute("T1", "C1") + "\n")
 	c := w.remote("C1")
 	silent(t, c.post("s1", "Chat 1.", "[]"))
 	thread := w.roots(1)[0].posted
@@ -1574,7 +1585,7 @@ func TestClickOutlivesANewSubscribe(t *testing.T) {
 func TestUnapprovedRoute(t *testing.T) {
 	t.Parallel()
 	w := conversing(t)
-	w.config("routes:\n  repo:h/o/C1: {workspace: T1, channel: C1}\n")
+	w.config("relay: turns\nroutes:\n  repo:h/o/C1: {workspace: T1, channel: C1}\n")
 	c := w.remote("C1")
 	silent(t, c.sync("s1", ""))
 	_, answer := c.asked()
@@ -1649,7 +1660,7 @@ func TestMovedRouteKeepsTheThread(t *testing.T) {
 	w := conversing(t)
 	c := w.remote("C1")
 	silent(t, c.sync("s1", ""))
-	w.config("routes:\n  repo:h/o/C1: " + approvedRoute("T1", "C2") + "\n")
+	w.config("relay: turns\nroutes:\n  repo:h/o/C1: " + approvedRoute("T1", "C2") + "\n")
 	silent(t, c.post("s1", "Here.", "[]"))
 	root := w.roots(1)[0]
 	w.holds(root.posted, "Here.")
