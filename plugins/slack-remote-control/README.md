@@ -3,10 +3,10 @@
 Routes a repository, or all of an organization's repositories, to a
 Slack channel, and holds a Claude Code session's conversation in a
 thread of that channel: what Claude ends a turn with, for the turns
-that ask or answer a person unless the session is set to post every
-turn; the replies people make; and the tool-use permission prompts. A
-command can also post to the channel from a checkout and wait for a
-reply.
+that ask something or answer a reply from the thread unless the session
+is set to post every turn; the replies people make; and the tool-use
+permission prompts. A command can also post to the channel from a
+checkout and wait for a reply.
 
 ## Requirements
 
@@ -447,10 +447,10 @@ it in a turn of its own.
 
 A reply made while Claude is working is held until the turn ends: the
 thread shows `Held until the current turn ends.`, and the held replies
-are delivered in the order they were made, after the turn's own text is
-posted. Only an idle session starts a turn for a reply, and that turn
-is how the plugin knows Claude Code took the reply, so one handed over
-during a turn would go unconfirmed.
+are delivered in the order they were made, after the turn's own text
+when that turn is posted. Only an idle session starts a turn for a
+reply, and that turn is how the plugin knows Claude Code took the
+reply, so one handed over during a turn would go unconfirmed.
 
 This warning means that Claude Code started no turn within 10 seconds
 of a reply, which happens in a session started without the flag:
