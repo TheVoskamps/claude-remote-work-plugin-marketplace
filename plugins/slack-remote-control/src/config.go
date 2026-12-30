@@ -111,7 +111,7 @@ func parseConfig(data []byte) (*config, error) {
 		return nil, err
 	}
 	parsed := &config{
-		idleTimeout: defaultIdleTimeout, olderClients: defaultOlderClients, relay: relayTurns, routes: map[string]route{},
+		idleTimeout: defaultIdleTimeout, olderClients: defaultOlderClients, relay: relayDecisions, routes: map[string]route{},
 	}
 	for _, entry := range entries {
 		switch entry.key {

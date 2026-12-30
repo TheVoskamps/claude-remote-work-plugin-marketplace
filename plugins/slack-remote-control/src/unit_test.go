@@ -56,9 +56,14 @@ func TestConfigDefaults(t *testing.T) {
 	for _, text := range []string{"", "# nothing yet\n", "routes:\n"} {
 		parsed, err := parseConfig([]byte(text))
 		if err != nil || parsed.idleTimeout != 5*time.Minute || len(parsed.routes) != 0 ||
-			parsed.relay != relayTurns || parsed.olderClients != (olderClients{minors: 2}) || parsed.threadPrefix != "" {
+			parsed.relay != relayDecisions || len(parsed.decisionPatterns) != 0 ||
+			parsed.olderClients != (olderClients{minors: 2}) || parsed.threadPrefix != "" {
 			t.Errorf("%q parses to %+v, %v", text, parsed, err)
 		}
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if loaded, err := loadConfig(); err != nil || loaded.relay != relayDecisions || len(loaded.decisionPatterns) != 0 {
+		t.Errorf("without a config.yml the config is %+v, %v", loaded, err)
 	}
 	if slackTimeout != 10*time.Second || hubWait != 15*time.Second || formTimeout != time.Hour {
 		t.Error("a timeout has another default than specified")
