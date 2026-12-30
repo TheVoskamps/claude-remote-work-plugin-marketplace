@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.0
+
+- Changed: the relay level is now `decisions` when nothing sets one,
+  where it was `turns`. A session then posts a turn that ends on a
+  question, and every turn while an answer to a reply from the thread
+  is owed. To bring back posting every turn, set `relay: turns` in
+  `config.yml`.
+- Changed: with sdlc 0.129.0 or earlier, the new default leaves out
+  sdlc's decisions, which can end on a line without a question mark.
+  Updating sdlc to 0.130.0 or later brings them back, and so does this
+  pattern in `decision-patterns`:
+
+  ```yaml
+  decision-patterns:
+    - '^(## )?Decision [0-9]+$'
+  ```
+
 ## 0.5.0
 
 - Changed: the relay level `decisions` now posts a turn that ends on a
